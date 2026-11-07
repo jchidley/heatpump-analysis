@@ -6,6 +6,32 @@ Supporting reference and evidence for heating-control work. The canonical curren
 
 This file is for compact extra reference notes that are useful to humans but too detailed or too transient for the canonical `lat.md` summary.
 
+## Installer access and maintenance reminder
+
+The two Vaillant panels have different installer codes; **17 is not the VRC 700 default**.
+
+| Panel | Installer access |
+|---|---|
+| **VRC 700 / multiMATIC** — system controller with rotary dial | **Menu → Installer level → Enter code**; factory default **000**, unless changed by the installer. |
+| **VWZ AI** — indoor heat-pump appliance interface | **Menu → Installer level → 17 → OK**. |
+
+**Do not factory-reset either panel to recover installer access or clear a reminder.** A factory reset can erase configured settings. If the default code is rejected, check with the installer rather than resetting or changing commissioning/safety settings.
+
+### VRC 700 scheduled service reminder
+
+1. Open **Menu → Installer level** and enter **000**, if unchanged.
+2. Select **Service information → Service date → Next service on**.
+3. After servicing has been completed, set the next service date to the agreed due date.
+
+The calendar reminder appears when the stored service date is reached. Updating that date addresses the scheduled reminder, **not** an equipment maintenance condition or fault. Messages such as **“Service heat pump 1”** or **“Low water pressure”** need their own diagnosis; clearing a reminder does not resolve the underlying condition.
+
+**Hardware verification caveat:** the manual instructions were verified in the energy-hub session, but we have not confirmed that **000** works on this installed VRC 700 or that changing the service date cleared its reminder.
+
+Manual sources checked in that session (printed page numbers):
+
+- [Vaillant VRC 700 installation instructions](https://professional.vaillant.co.uk/downloads/product-manuals/vrc-700/vrc-700-installation-instructions-1968307.pdf), pp. 9, 28 and 36: factory reset warning, installer/default-code and service-date settings, and maintenance messages.
+- [Vaillant VWZ AI heat-pump appliance interface manual](https://professional.vaillant.co.uk/downloads/aproducts/renewables-1/arotherm-plus/monoblock-heat-pump-system-vwz-ai-heat-pump-appliance-interface-2685948.pdf), §7.5, p. 22: installer-level access with code **17**.
+
 ## VRC 700 heat-curve formula reference
 
 Useful as an intuition/initial-guess aid, not as the control law:
