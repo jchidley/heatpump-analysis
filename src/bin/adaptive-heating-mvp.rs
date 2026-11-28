@@ -942,6 +942,10 @@ fn query_latest_measurement_value_pg(
     let cutoff = lookback_cutoff(lookback)?;
     let mut pg = pg_client(conninfo)?;
 
+    if (measurement, field) == ("dhw", "remaining_litres") {
+        return query_latest_dhw_remaining_pg(&mut pg, cutoff);
+    }
+
     match latest_measurement_pg_route(measurement, field) {
         LatestMeasurementPgRoute::MulticalColumn { column } => {
             let sql = format!(
@@ -970,6 +974,27 @@ fn query_latest_measurement_value_pg(
                 .with_context(|| format!("query measurement {measurement}.{field} latest value"))
         }
     }
+}
+
+// A NULL row explicitly revokes trust; never skip it in favour of an older value.
+fn query_latest_dhw_remaining_pg(pg: &mut PgClient, cutoff: DateTime<Utc>) -> Result<Option<f64>> {
+    let row = pg
+        .query_opt(
+            "SELECT remaining_litres FROM dhw WHERE time >= $1
+             ORDER BY time DESC, (remaining_litres IS NULL) DESC LIMIT 1",
+            &[&cutoff],
+        )
+        .context("query latest dhw.remaining_litres row")?;
+    let litres = row
+        .map(|r| r.try_get::<_, Option<f64>>(0))
+        .transpose()
+        .context("decode latest dhw.remaining_litres row")?
+        .flatten();
+    Ok(valid_remaining_litres(litres))
+}
+
+fn valid_remaining_litres(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,7 +1682,10 @@ fn plan_dhw_schedule(
     let t1_needs_charge = predicted_t1.map(|t1| t1 < trigger);
     let storage_needs_charge = hwc_storage_c.map(|t| t < trigger - 2.0);
     let slot_draw_budget_l = expected_dhw_draw_l_for_slot(slot);
-    let practical_remaining_litres = match (remaining_litres, recommended_full_litres) {
+    let practical_remaining_litres = match (
+        valid_remaining_litres(remaining_litres),
+        recommended_full_litres,
+    ) {
         (Some(remaining), Some(recommended)) => Some(remaining.min(recommended.max(0.0))),
         (Some(remaining), None) => Some(remaining),
         _ => None,
@@ -3352,6 +3380,126 @@ mod tests {
         assert!(plan.reason.contains("remaining=50L"));
         assert!(plan.reason.contains("slot_budget=72L"));
         assert!(plan.reason.contains("volume_needs_charge=true"));
+    }
+
+    // @lat: [[tests#Adaptive heating controller#Latest DHW volume row is authoritative]]
+    #[test]
+    #[ignore = "requires DHW_TEST_POSTGRES_URL pointing to a disposable loopback PostgreSQL database"]
+    fn dhw_latest_row_pg_fixture() {
+        let url = std::env::var("DHW_TEST_POSTGRES_URL").expect("set DHW_TEST_POSTGRES_URL");
+        let parsed = reqwest::Url::parse(&url).expect("valid PostgreSQL URL");
+        assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+        assert!(matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")));
+        assert!(
+            parsed.query().is_none(),
+            "URL parameters could override the host"
+        );
+        let mut pg = PgClient::connect(&url, NoTls).expect("connect to loopback fixture");
+        pg.batch_execute(
+            "CREATE TEMP TABLE dhw (time timestamptz NOT NULL, remaining_litres double precision)",
+        )
+        .unwrap();
+        let cutoff = Utc::now() - chrono::TimeDelta::hours(6);
+        assert_eq!(
+            query_latest_dhw_remaining_pg(&mut pg, cutoff).unwrap(),
+            None
+        );
+        pg.batch_execute("INSERT INTO dhw VALUES (now() - interval '2 minutes', 25)")
+            .unwrap();
+        assert_eq!(
+            query_latest_dhw_remaining_pg(&mut pg, cutoff).unwrap(),
+            Some(25.0)
+        );
+        pg.batch_execute("INSERT INTO dhw VALUES ((SELECT max(time) FROM dhw), NULL)")
+            .unwrap();
+        assert_eq!(
+            query_latest_dhw_remaining_pg(&mut pg, cutoff).unwrap(),
+            None
+        );
+        pg.batch_execute("INSERT INTO dhw VALUES (now(), '-Infinity')")
+            .unwrap();
+        assert_eq!(
+            query_latest_dhw_remaining_pg(&mut pg, cutoff).unwrap(),
+            None
+        );
+        pg.batch_execute("TRUNCATE dhw; INSERT INTO dhw VALUES (now() - interval '7 hours', 25)")
+            .unwrap();
+        assert_eq!(
+            query_latest_dhw_remaining_pg(&mut pg, cutoff).unwrap(),
+            None
+        );
+    }
+
+    // @lat: [[tests#Adaptive heating controller#Unknown remaining litres never trigger volume charging]]
+    #[test]
+    fn dhw_scheduler_unknown_volume_preserves_temperature_checks() {
+        let config = test_config();
+        let now = Local.with_ymd_and_hms(2026, 4, 5, 13, 30, 0).unwrap();
+        for remaining in [
+            None,
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            assert!(plan_dhw_schedule(
+                &config,
+                now,
+                Some(10.0),
+                Some(50.0),
+                Some(50.0),
+                remaining,
+                Some(221.0),
+                Some("normal"),
+                None
+            )
+            .is_none());
+            assert!(
+                plan_dhw_schedule(
+                    &config,
+                    now,
+                    Some(10.0),
+                    Some(30.0),
+                    Some(50.0),
+                    remaining,
+                    Some(221.0),
+                    Some("normal"),
+                    None
+                )
+                .unwrap()
+                .launch_now
+            );
+            assert!(
+                plan_dhw_schedule(
+                    &config,
+                    now,
+                    Some(10.0),
+                    Some(50.0),
+                    Some(30.0),
+                    remaining,
+                    Some(221.0),
+                    Some("normal"),
+                    None
+                )
+                .unwrap()
+                .launch_now
+            );
+        }
+        assert!(
+            plan_dhw_schedule(
+                &config,
+                now,
+                Some(10.0),
+                Some(50.0),
+                Some(50.0),
+                Some(0.0),
+                None,
+                Some("normal"),
+                None
+            )
+            .unwrap()
+            .launch_now
+        );
     }
 
     // @lat: [[tests#Adaptive heating controller#Recommended full litres caps optimistic remaining estimate]]

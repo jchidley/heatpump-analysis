@@ -58,6 +58,14 @@ This spec verifies that a sufficiently depleted predicted T1 launches normal-mod
 
 This spec verifies that the scheduler now treats low `dhw.remaining_litres` as an independent recharge trigger, so a deceptively warm T1 cannot hide an already-depleted practical hot-water budget.
 
+### Latest DHW volume row is authoritative
+
+An ignored PostgreSQL fixture uses a temporary table on an explicitly supplied loopback URL to check that a newer NULL or invalid value cannot fall back to an older numeric row, and that the lookback applies.
+
+### Unknown remaining litres never trigger volume charging
+
+This spec checks unknown, negative and non-finite volumes cannot trigger charging, while zero can and both temperature checks still work independently.
+
 ### Recommended full litres caps optimistic remaining estimate
 
 This spec verifies that the scheduler caps `remaining_litres` by the latest `dhw_capacity.recommended_full_litres`, preventing an over-optimistic remaining-volume estimate from suppressing a needed recharge.
