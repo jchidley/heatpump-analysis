@@ -1,0 +1,11 @@
+CREATE EXTENSION IF NOT EXISTS timescaledb;
+CREATE TABLE emonth (time timestamptz NOT NULL, temperature double precision);
+SELECT create_hypertable('emonth','time');
+INSERT INTO emonth VALUES (now(),19.5);
+CREATE TABLE zigbee (time timestamptz, device text, temperature double precision);
+INSERT INTO zigbee VALUES (now(),'aldora_temp_humid',20.0);
+CREATE TABLE multical (time timestamptz, dhw_t1 double precision);
+INSERT INTO multical VALUES (now(),44);
+CREATE TABLE dhw (time timestamptz, remaining_litres double precision);
+INSERT INTO dhw VALUES (now(),180);
+SELECT pilot_trial.open_period('vaillant',now()-interval '1 minute','fixture: verified baseline',true);

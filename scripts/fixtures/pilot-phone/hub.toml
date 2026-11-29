@@ -1,0 +1,14 @@
+[dhw]
+full_litres = 220
+t1_decay_rate = 0.25
+reduced_t1 = 42
+hwc_crash_threshold = 5
+vol_above_hwc = 148
+draw_flow_min = 100
+gap_sharp = 3.5
+gap_dissolved = 1.5
+[database]
+host = "127.0.0.1"
+port = 5432
+dbname = "energy"
+user = "energy"
