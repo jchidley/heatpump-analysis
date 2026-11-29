@@ -70,7 +70,7 @@ def verified_before_open(rows, mode):
                        ("Z1OpMode", "night" if mode == "adaptive" else "auto")]:
         # Must read the correct reply after any write to that register and before
         # the attributed interval begins, not just before the HTTP reply.
-        last_write = max((t for t, cmd, _ in rows if cmd.startswith(f"write -c 700 {reg} ")),
+        last_write = max((t for t, cmd, _ in rows if t // 1000 <= opened_us and cmd.startswith(f"write -c 700 {reg} ")),
                          default=0)
         assert any(last_write < t and t // 1000 <= opened_us and
                    cmd == f"read -f -c 700 {reg}" and reply == value
@@ -111,7 +111,7 @@ verified_before_open(events()[start:], "adaptive")
 # The real loop must see the synthetic plant and log a usable model decision;
 # activation readbacks alone do not exercise actual adaptive flow control.
 for _ in range(20):
-    if sql("SELECT count(*) FROM adaptive_heating_mvp WHERE mode NOT IN ('disabled','monitoronly') "
+    if sql("SELECT count(*) FROM adaptive_heating_mvp WHERE mode='heating_trial' "
            "AND model_required_flow IS NOT NULL AND leather_temp_c IS NOT NULL") != "0":
         break
     time.sleep(1)
