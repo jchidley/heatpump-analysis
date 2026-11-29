@@ -7,7 +7,13 @@ mkdir "$d/bin"
 export XDG_STATE_HOME="$d/state" LOG="$d/log" TEST_CASE=normal
 cat > "$d/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
-if [[ $TEST_CASE == active ]]; then echo '{"mode":"occupied","target_flow_c":null}'; else echo '{"mode":"disabled","target_flow_c":null}'; fi
+mode=disabled; handback=false; ledger=false
+case "$TEST_CASE" in
+    active) mode=heating_trial ;;
+    pending) handback=true ;;
+    gap) ledger=true ;;
+esac
+printf '{"mode":"%s","target_flow_c":null,"handback_pending":%s,"ledger_close_pending":%s}\n' "$mode" "$handback" "$ledger"
 MOCK
 cat > "$d/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
@@ -36,9 +42,9 @@ bash "$script" --save > "$d/out"
 grep -q $'\tverified\tvaillant$' "$d/out"
 [[ $(wc -l < "$LOG") == 15 ]]
 cmp "$d/out" "$XDG_STATE_HOME"/adaptive-heating-mvp/period-readbacks/*-vaillant.tsv
-for TEST_CASE in drift active err; do
+for TEST_CASE in drift active pending gap err; do
     if bash "$script" --save > "$d/out" 2> "$d/err"; then echo "accepted $TEST_CASE" >&2; exit 1; fi
     [[ ! -s "$d/out" && -s "$d/err" ]]
 done
 [[ $(find "$XDG_STATE_HOME" -type f | wc -l) == 1 ]]
-echo "Vaillant read-back: valid, drift, active, and bus-error cases passed"
+echo "Vaillant read-back: valid, drift, active, pending recovery and bus-error cases passed"

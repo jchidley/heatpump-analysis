@@ -1,6 +1,6 @@
 # Heating trial operator runbook
 
-Use this ledger to compare periods of verified **Vaillant/VRC 700** and **adaptive** control for this installation. The commands do not hand over control, start or stop services, restore settings, write telemetry, or require a Rust rebuild. Perform and verify any separately authorised handover before recording it. No trial dates are seeded.
+Use the phone or controller client to change heating control. Use this ledger to compare periods of verified **Vaillant/VRC 700** and **adaptive** control for this installation. The ledger commands do not hand over control, start or stop services, restore settings, write telemetry, or require a Rust rebuild. Perform and verify any separately authorised handover before recording it. No trial dates are seeded.
 
 ## Install and start
 
@@ -22,6 +22,8 @@ To start with adaptive instead, replace `start vaillant` with `start adaptive` *
 ## Record handovers and cold reports
 
 **For live switches use the phone or the controller client**, not manual close/open. `bash scripts/switch-pilot-period.sh preview` sends a one-shot no-write preview. While home in daylight, `adaptive` selects the first supervised block with zone-off coasting disabled; `vaillant` requests verified hand-back for a control block. Both switches are controller/ledger operations. A failed read-back or ledger update is unconfirmed: inspect the status, period and settings before retrying. Do not fall back to old mode or kill toggles. To end the study, first return to Vaillant and verify the result, then use `bash scripts/pilot-trial.sh finish`. No timer or complaint ends the study.
+
+If a read-back times out, check the response, controller status and ledger before doing anything else. An independently verified Vaillant snapshot can reopen a gap at its verification time; do not backdate it. The read-only verifier requires no physical or ledger recovery pending.
 
 The lower-level ledger commands below are for initialisation or an operator reconciling an independently verified gap, not a substitute for switching the plant.
 

@@ -11,8 +11,10 @@ stamp() { date -u +%FT%TZ; }
 disabled() {
     local status
     status=$(curl -fsS --max-time 6 http://127.0.0.1:3031/status)
-    [[ $status =~ \"mode\"[[:space:]]*:[[:space:]]*\"disabled\" && $status =~ \"target_flow_c\"[[:space:]]*:[[:space:]]*null ]] || {
-        echo "Cannot verify disabled controller with no target" >&2; return 1;
+    [[ $status =~ \"mode\"[[:space:]]*:[[:space:]]*\"disabled\" && $status =~ \"target_flow_c\"[[:space:]]*:[[:space:]]*null &&
+       $status =~ \"handback_pending\"[[:space:]]*:[[:space:]]*false &&
+       $status =~ \"ledger_close_pending\"[[:space:]]*:[[:space:]]*false ]] || {
+        echo "Cannot verify disabled controller with no target or pending recovery" >&2; return 1;
     }
     printf '%s\tstatus\t%s\n' "$(stamp)" "$status"
 }
