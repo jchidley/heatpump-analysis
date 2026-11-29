@@ -1,12 +1,12 @@
 # Heating Control
 
-V2 model-predictive controller for the Vaillant aroTHERM Plus. The live controller now runs the thermal solver across day and night with an active DHW launch scheduler plus timer fallback rails.
+V2 model-predictive controller for the Vaillant aroTHERM Plus. DHW and timer behavior are observation-only; the code does not establish live activation.
 
 ## Control Objective
 
 Minimise total electrical input while keeping Leather in the 20–21°C comfort band during waking hours (07:00–23:00).
 
-Electrical kWh is the only cost function. COP is a derived intermediate, not a target — if electrical input is minimised, COP is necessarily good. Thermal energy is an output of the physics, not a goal. This principle drives every control decision: overnight trajectory shape, coast/heat switching, flow-temp selection, and DHW scheduling.
+Electrical kWh is the only cost function. COP is a derived intermediate, not a target — if electrical input is minimised, COP is necessarily good. Thermal energy is an output of the physics, not a goal. This principle informs overnight trajectory shape, coast/heat switching and flow-temperature selection.
 
 ## Two-Loop Architecture
 
@@ -16,13 +16,13 @@ VRC 700 treated as a black box. `Z1OpMode=night` (SP=19) on startup eliminates O
 
 Runs every 900s ([[src/bin/adaptive-heating-mvp.rs#run_outer_cycle]]). Open-Meteo forecast + live thermal solver ([[src/thermal/display.rs#bisect_mwt_for_room]]) → target flow temp → initial curve guess via [[src/bin/adaptive-heating-mvp.rs#calculate_required_curve_for_target]].
 
-Uses forecast temperature, solar irradiance, and humidity. `ForecastCache` refreshes every 3600s. When compressor is not actively heating, falls back to `default_delta_t_c` (4.0°C) instead of live flow-return ΔT — prevents target oscillation when flow ≈ return. At the warm low-load end, when forecast outside is within 5°C of the VRC setpoint (19°C) and required flow is ≤28.5°C, the outer loop no longer inverts the heat-curve formula because that mapping becomes ill-conditioned; it seeds the known-safe baseline curve (0.55) and suppresses inner-loop flow chasing so the 60-second loop cannot ramp to curve 4.00 for a 26–27°C target. During active heating, the outer loop also avoids ratcheting the curve back down when the model seed is below the current curve but `Hc1ActualFlowTempDesired` is still materially below `target_flow_c`; this stops the 15-minute loop from fighting the 60-second feedback loop while the VRC is still converging. Model calculation runs every tick even during DHW charges — only eBUS writes are suppressed. Action is logged as `dhw_active` with full model fields so the controller is never blind.
+Uses forecast temperature, solar irradiance, and humidity. `ForecastCache` refreshes every 3600s. When compressor is not actively heating, falls back to `default_delta_t_c` (4.0°C) instead of live flow-return ΔT — prevents target oscillation when flow ≈ return. At the warm low-load end, when forecast outside is within 5°C of the VRC setpoint (19°C) and required flow is ≤28.5°C, the outer loop no longer inverts the heat-curve formula because that mapping becomes ill-conditioned; it seeds the known-safe baseline curve (0.55) and suppresses inner-loop flow chasing so the 60-second loop cannot ramp to curve 4.00 for a 26–27°C target. During active heating, the outer loop also avoids ratcheting the curve back down when the model seed is below the current curve but `Hc1ActualFlowTempDesired` is still materially below `target_flow_c`; this stops the 15-minute loop from fighting the 60-second feedback loop while the VRC is still converging. During DHW or defrost, the controller clears the heating target and records `hold_busy` rather than adjusting heating.
 
 Space-heating demand is generated from a Leather trajectory. During waking hours the target is the midband comfort setpoint (20.5°C). Overnight the target steps down to the comfort-band floor (20.0°C) — a flat hold, not a ramp. Coast is allowed when Leather is above the floor and outside temperature is not in the cold-deficit region. This minimises electrical input: coast is free, and holding the floor at equilibrium flow uses the lowest possible flow temp. See [[heating-control#Overnight Strategy#Trajectory Logic]].
 
-Before and alongside space-heating decisions, the same loop predicts cylinder-top T1 at waking time and calls [[src/bin/adaptive-heating-mvp.rs#sync_morning_dhw_timer]] so VRC 700 timer windows remain fallback rails. It reads `hmu HwcMode`, raw Powerwall telemetry for observability, and the explicit `energy-hub` headroom topic `emon/tesla/discretionary_headroom_to_next_cosy_kWh`. Overnight non-Cosy launches are now judged against that headroom signal rather than re-deriving battery adequacy locally from SoC and power flows. When the chosen slot is active and predicted T1 at 07:00 falls below the comfort floor, it actively launches DHW via `HwcSFMode=load`.
+Cylinder temperature/mode and battery telemetry are read for observation and decision logging only. The previous DHW scheduler and morning-timer fallback behavior is not a current actuator path: DHW timers are fixed/observational, and the controller does not launch DHW via `HwcSFMode=load`. The former `sync_morning_dhw_timer` symbol no longer exists.
 
-The contract is now: `energy-hub` publishes discretionary battery headroom to the next Cosy window, while the heating controller decides whether that headroom is worth spending on DHW timing. The morning/afternoon/evening asymmetry remains an operational sense check, not the primary control law: the actual decision should remain model-based and telemetry-driven, with heuristics used only to sanity-check outputs and highlight suspicious conclusions.
+The headroom estimate is observational; it does not authorize a DHW charge.
 
 ### Inner Loop
 
@@ -47,7 +47,7 @@ Startup sequence establishes clean control state. Shutdown restores VRC 700 to a
 
 **Startup**: `Z1OpMode=night` (value 3) + `Hc1MinFlowTempDesired=19`. Night mode uses `Z1NightTemp` (19°C) permanently — flat setpoint, no timer transitions. MinFlow lowered from 20→19 to remove the hidden floor that prevented genuine coast (curve 0.10 at MinFlow=20 still produced 20°C+ flow).
 
-**Shutdown** ([[src/bin/adaptive-heating-mvp.rs#restore_baseline]]): `Z1OpMode=auto` + `Hc1HeatCurve=0.55` + `Hc1MinFlowTempDesired=20` + `HwcSFMode=auto`, and all `HwcTimer_<Weekday>` registers are restored to the three-window Cosy baseline. VRC 700 resumes timer control with factory defaults.
+**Shutdown and requested handback** ([[src/bin/adaptive-heating-mvp.rs#restore_baseline]]): verify/restore the heating baseline `Z1OpMode=auto`, `Hc1HeatCurve=0.55` and `Hc1MinFlowTempDesired=20`. DHW settings and timers are not written. An unverified handback remains pending for recovery.
 
 ## Modes
 
@@ -58,12 +58,14 @@ Each mode has its own branch in the outer loop. Mode persisted as TOML in state 
 | `Occupied` | Full comfort targeting (two-loop control) |
 | `ShortAbsence` | Reduced target |
 | `AwayUntil` | 15°C frost protection (curve 0.30, ~£0.50/day vs ~£2.50). Week away saves ~£14 |
-| `Disabled` | No eBUS writes |
-| `MonitorOnly` | Read-only, log decisions without writing |
+| `Disabled` | No adaptive writes; requested or pending handback may write the heating baseline |
+| `MonitorOnly` | Observe and log after verified handback; pending recovery may write the heating baseline |
 
-API on port 3031: `/status`, `/mode/{mode}`, `/kill` (toggle). Mobile controls proxied via z2m-hub (:3030).
+API on port 3031: `GET /status`, mode control via `/mode/{mode}`, and `/kill` for disabling/restoring baseline; CLI also provides `status`, `restore-baseline`, and `recover-baseline`. Mobile controls are proxied via z2m-hub (:3030). `/status` reports `handback_pending`; pending recovery is not evidence that baseline restoration has completed.
 
-`/kill` is a toggle: when active → restores VRC 700 baseline + sets `Disabled`; when `Disabled` → re-runs startup eBUS writes (`Z1OpMode=night`, `MinFlow=19`) + sets `Occupied`. Transitioning from `Disabled`/`MonitorOnly` to any active mode also re-runs startup writes via [[src/bin/adaptive-heating-mvp.rs#reinitialize_ebus]]. On service restart, startup eBUS writes are skipped if persisted mode is `Disabled`/`MonitorOnly`.
+`/kill` requests a verified heating handback and `Disabled`; activation from a passive mode requires verified prerequisites and startup writes via [[src/bin/adaptive-heating-mvp.rs#reinitialize_ebus]]. Failed activation attempts handback; incomplete recovery remains pending. Startup and service shutdown retain their recovery safeguards.
+
+Transient invalid input or a failed adjustment clears the heating target and holds rather than automatically switching control or writing a baseline. Outer failures log `hold_unverified`; inner failures record the reason. Outdoor values must be plausible and reject nonzero float32 subnormals. The controller also checks `hmu Status01` for early DHW pump activity before permitting heating, even if compressor status still says heating; missing or invalid pump status cannot authorize a write. These details reflect parent commit `94c16a7`, not this documentation branch’s older controller code.
 
 ## Overnight Strategy
 
@@ -128,15 +130,13 @@ The controller targets Leather but all rooms are on the same circuit. Empirical 
 
 Actual morning temps from 7 days of sensor data (31 Mar–7 Apr). Elvina is the only occupied bedroom with a comfort problem: it cools from ~18–20°C at bedtime to 16–17°C by morning. Current overnight moisture analysis (full proxy-network baseline, now cross-checkable against the deployed outdoor sensor) says nearly all excess UA is ventilation (ACH ≈1.0 vs model 0.51; **6.8× Aldora’s rate**), not fabric. A vent-closure intervention would likely cut UA 32→17 W/K (+3°C overnight), but that is no longer the operational plan: the occupant wants vents open, the internal door closed, and accepts the colder room in winter. Leather emonth2 humidity confirms low ventilation (dog + closed door → ΔAH 0.39 g/m³, consistent with ACH ~0.6). Aldora is the opposite — sealed and warm overnight but with a mould risk from inadequate ventilation.
 
-### Active DHW Scheduling
+### DHW observation and retired scheduling
 
-Morning DHW contention is largely eliminated on clean crossover nights, so most nights remain a pure heating problem and only depleted evenings need another charge.
+The former DHW scheduler and timer writes were removed from the controller.
 
-During any Cosy window, DHW launches unconditionally if the cylinder needs charging — battery state is irrelevant because grid electricity is at its cheapest. Outside Cosy windows, the controller checks the `energy-hub` headroom signal `emon/tesla/discretionary_headroom_to_next_cosy_kWh` before launching. Currently only the overnight battery slot (00:00–04:00) is actively scheduled; the other non-Cosy gaps (07:00–13:00, 16:00–22:00) have no software DHW scheduling and rely on VRC 700 timer fallback rails. That signal is `available_above_reserve − projected_base_load_to_next_cosy`; positive means spare capacity, negative means deficit. The gate is `headroom >= dhw_event_kwh` (eco 1.9 kWh, normal 2.4 kWh). The controller also predicts T1 at 07:00, reads `hmu HwcMode` for the eco/normal kWh estimate, and now uses `dhw.remaining_litres` plus the latest `dhw_capacity.recommended_full_litres` as an independent practical-volume trigger. The latest `dhw` row within the six-hour lookback is authoritative even when `remaining_litres` is NULL: the hub inserts NULL on loss of trust and does not publish a range as a point. Missing, NULL, negative or non-finite remaining volume is unknown and cannot trigger a volume-based charge; the existing T1 and storage-temperature checks remain independent. Valid remaining litres are capped by the recommended full capacity before being compared with slot budgets (morning 89L, afternoon 72L, overnight 62L), so a warm T1 can no longer mask an already-depleted cylinder. Timer windows are still maintained as fallback rails by [[src/bin/adaptive-heating-mvp.rs#sync_morning_dhw_timer]]. Raw Powerwall SoC / power topics remain useful for observability but the scheduling decision uses the headroom signal, not raw telemetry.
+Cosy/overnight battery gates, volume triggers and T1 prediction no longer drive it. Headroom is logged as an observation, not a charge decision; no controller DHW activation or timer maintenance is claimed. The latest DHW volume query still treats the newest row as authoritative, including NULL or invalid values, rather than reviving an older reading. Historical scheduling details remain in git history.
 
-The headroom signal publishes every 10s and is part of the live control path. The energy-hub value is now explicitly current-SoC-based and carries projection metadata; during Cosy slots that means it does not extrapolate Tesla-controlled charging. The controller still ignores headroom during Cosy slots.
-
-Timer/tariff boundary rule: if an imported evening window arrives as `22:00–00:00`, the controller must normalize that to `22:00–23:59` for same-day runtime matching and to `22:00–-:-` for VRC 700 timer writes. The write-time conversion is the hard safety boundary: raw `00:00` must never be written to `HwcTimer_*`. `00:00` is not a valid end-of-day timer encoding on eBUS.
+Imported tariff windows ending at `00:00` are normalized to `23:59` for same-day runtime matching. For any future timer writer, eBUS end-of-day encoding must be `-:-`, not raw `00:00`; no current controller timer writer implements this conversion.
 
 ## Pilot History
 
@@ -148,11 +148,11 @@ Durable design lessons from V1 and V2 deployment. Historical detail can be recov
 - **τ settled at 36h**: initial 15h was too fast, 50h too slow. Operational overnight τ from 8 cooling segments.
 - **Sawtooth flag false alarm**: `daytime_model` ↔ `hold` alternations during DHW charges, not real curve oscillation.
 - **Inner loop standby guard**: `Hc1ActualFlowTempDesired=0.0` during HP standby causes runaway error. `fd < 1.0` guard skips inner loop.
-- **Model must run during DHW**: `!is_dhw` guard had skipped the entire model calculation, not just eBUS writes. Fix: model runs every tick; writes suppressed during DHW.
-- **DHW timer dedup must clear on failure**: eBUS write failures left dedup state set, suppressing retries. Dedup now cleared on write failure and on startup.
+- **DHW guard history**: an older model skipped calculations during DHW; current control holds instead of adjusting heating during DHW.
+- **DHW timer dedup history**: failures once suppressed retries; the controller timer-writing and dedup paths have since been removed.
 - **Coast-then-hold beats ramp**: linear ramp back-loaded the hardest rise into final hours. Flat comfort-floor hold uses −34% electrical at 9.5°C outside.
 - **Outer loop must not fight inner loop**: outer resets during active convergence forced the inner loop to relearn. Fix: defer downward outer-loop resets while flow still lags target.
-- **Headroom during Cosy**: derivation must use current SoC only because Tesla controls charging; metadata should make that basis explicit. Controller ignores headroom during Cosy. Lesson: verify MQTT topics arrive after energy-hub changes.
+- **Headroom during Cosy**: derivation must use current SoC only because Tesla controls charging; metadata should make that basis explicit. The current controller does not schedule DHW. Lesson: verify MQTT topics arrive after energy-hub changes.
 - **T1 standby decay**: 47 segments → P75 = 0.23°C/h. Naive hourly averages gave 0.12 (spanned charge events, unreliable).
 
 ## Writable eBUS Registers
@@ -164,8 +164,8 @@ The controller writes to a small set of VRC 700 registers via ebusd TCP.
 | `Hc1HeatCurve` | Primary control lever (0.10–4.00, IEEE 754 float) |
 | `Z1OpMode` | 0=off, 1=auto, 2=day, 3=night |
 | `Hc1MinFlowTempDesired` | Flow temp floor (19 during operation, 20 on restore) |
-| `HwcSFMode` | Active DHW launch lever (`auto` / `load`) |
-| `HwcTimer_<Weekday>` | Fallback rails; skip or keep the morning Cosy window based on predicted T1 |
+| `HwcSFMode` | No current DHW actuation; DHW observations only |
+| `HwcTimer_<Weekday>` | Fixed/observation-only; no controller timer scheduling |
 
 Future: `SetModeOverride` to HMU bypasses VRC 700. Message format decoded (D1C encoding). Requires outpacing the 700's 30-second writes.
 

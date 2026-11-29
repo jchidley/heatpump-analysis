@@ -3781,6 +3781,7 @@ mod tests {
         assert_eq!(cache.lock().unwrap().as_ref().unwrap().hours.len(), 2);
     }
 
+    // @lat: [[tests#Adaptive heating controller#Forecast refresh failure rejects stale or wrong-day cache]]
     #[test]
     fn forecast_refresh_failure_does_not_use_stale_cache_or_same_hour_yesterday() {
         let mut config = test_config();

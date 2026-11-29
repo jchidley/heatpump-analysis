@@ -60,7 +60,7 @@ On pi5data the path is TSDB store → `thermal/tsdb.rs` → calibration/validati
 
 ### Live Control Path
 
-Open-Meteo forecast drives the outer loop, which solves for minimum-electrical-input flow temp via the thermal model and may launch DHW based on T1 plus Powerwall telemetry.
+Open-Meteo forecast drives the outer loop, which solves for minimum-electrical-input flow temperature via the thermal model. DHW and timer data are observation-only; no DHW launch or timer scheduling is part of the current controller actuator path.
 
 The path is: Open-Meteo forecast → outer loop → trajectory-aware [[src/thermal/display.rs#bisect_mwt_for_room]] solve → target flow → inner loop → eBUS `Hc1HeatCurve` write. The controller now requires PostgreSQL for latest-value reads and mirrors each decision row into TimescaleDB, with local JSONL logging side-by-side.
 

@@ -120,20 +120,9 @@ The 2026-05-23 review found `/home/jack/adaptive-heating-mvp` on `pi5data` is no
 
 ## DHW Scheduling
 
-DHW scheduling is operational within the adaptive controller. This section uses the same status taxonomy as the controller section, plus **Manual** for items that cannot be automated in software. See [[heating-control#Overnight Strategy#Active DHW Scheduling]] for current logic and [[domain#DHW Cylinder]] for cylinder facts.
+DHW scheduling is no longer an adaptive-controller actuator path. See [[heating-control#Overnight Strategy#DHW observation and retired scheduling]] and [[domain#DHW Cylinder]].
 
-Detailed plan: [`docs/dhw-plan.md`](../docs/dhw-plan.md)
-
-### Progressing: Volume-Aware DHW Demand Prediction
-
-This remains the main actionable DHW software item, but the controller no longer relies on T1 alone.
-
-The current guardrail uses `dhw.remaining_litres` and `dhw_capacity.recommended_full_litres` so a warm-looking T1 can no longer hide a practically depleted cylinder. The 2026-05-23 review saw **183** `dhw_active` rows, **9** `dhw_schedule_launch` rows, fresh `multical`, and no storage-temperature zero rows, but failed writes and null storage inputs remain. Remaining work: tune slot budgets, verify no over-trigger regressions, reject impossible or missing storage temperatures as stale input, and decide whether later slots should be demand-ranked more explicitly.
-
-Immediate follow-up still needed:
-- keep controller-path coverage for imported `22:00–00:00` tariff windows
-- keep the runtime rule that raw `00:00` must normalize to `23:59` for same-day matching and to `-:-` for VRC 700 writes
-- keep a deployment/ops smoke check that rejects any observed `HwcTimer_*` write containing raw `00:00`
+The former volume-aware scheduling plan and its 2026-05-23 deployment observations are historical, not evidence of current control. Any future scheduler needs a new design and validation; raw `00:00` must never be written as an eBUS timer end. Detailed historical plan: [`docs/dhw-plan.md`](../docs/dhw-plan.md).
 
 ### Open: Multical stale-data alerting
 

@@ -4,11 +4,13 @@ lat:
 ---
 # Tests
 
-Targeted executable specs for controller invariants that are safety- or cost-sensitive enough to require explicit code coverage.
+Executable specs for safety- and cost-sensitive invariants.
 
 ## Adaptive heating controller
 
-These tests pin the controller rules that must not drift silently as overnight and DHW scheduling logic evolves.
+These tests pin current controller and observation rules.
+
+The former DHW launch, volume-trigger, T1 prediction, weekday/timer-writing and dedup specs are retired: those scheduling and timer control paths were removed, not proven by the remaining observation helpers. Historical behavior is available in git history.
 
 ### Overnight target stays at the comfort floor until waking
 
@@ -24,51 +26,15 @@ This spec verifies overnight coast is only allowed when Leather is still above t
 
 ### Battery headroom threshold depends on DHW mode
 
-This spec verifies Eco and normal DHW modes use different energy budgets when deciding whether battery headroom can carry a charge event to the next Cosy slot.
-
-### Cosy windows ignore battery gating for DHW
-
-This spec verifies DHW launches in every Cosy slot even when the battery signal is low or missing, matching the rule that cheap-grid periods must not be headroom-gated.
+This spec verifies the observational headroom estimate uses different Eco and normal DHW energy budgets; it does not schedule a charge.
 
 ### Battery headroom adequacy is monotonic
 
 This spec verifies that increasing discretionary battery headroom cannot make the adequacy decision worse for a fixed DHW mode.
 
-### Eco-mode overnight DHW bypasses the battery gate
-
-This spec verifies that overnight DHW in eco mode launches even when the discretionary headroom signal is inadequate, because the smaller eco charge should not be deferred to the next Cosy slot.
-
-### Overnight battery DHW waits without adequate headroom
-
-This spec verifies that a normal-mode overnight DHW event is deferred to the next Cosy slot when the battery headroom signal is insufficient and no cold-night override applies.
-
-### Overnight battery DHW launches when headroom is sufficient
-
-This spec verifies that a normal-mode overnight DHW event launches immediately in the overnight battery-backed slot once discretionary headroom is sufficient to cover the expected charge.
-
-### Cold nights override overnight battery gating for DHW
-
-This spec verifies that sub-2C overnight conditions force an immediate normal-mode DHW launch even when battery headroom is inadequate, so the scheduler does not gamble on a cold morning cylinder.
-
-### Large overnight T1 deficits override battery gating for DHW
-
-This spec verifies that a sufficiently depleted predicted T1 launches normal-mode overnight DHW immediately even in mild weather, preventing severe morning hot-water shortfalls from waiting for the next Cosy slot.
-
-### Low remaining litres triggers DHW even when T1 looks safe
-
-This spec verifies that the scheduler now treats low `dhw.remaining_litres` as an independent recharge trigger, so a deceptively warm T1 cannot hide an already-depleted practical hot-water budget.
-
 ### Latest DHW volume row is authoritative
 
 An ignored PostgreSQL fixture uses a temporary table on an explicitly supplied loopback URL to check that a newer NULL or invalid value cannot fall back to an older numeric row, and that the lookback applies.
-
-### Unknown remaining litres never trigger volume charging
-
-This spec checks unknown, negative and non-finite volumes cannot trigger charging, while zero can and both temperature checks still work independently.
-
-### Recommended full litres caps optimistic remaining estimate
-
-This spec verifies that the scheduler caps `remaining_litres` by the latest `dhw_capacity.recommended_full_litres`, preventing an over-optimistic remaining-volume estimate from suppressing a needed recharge.
 
 ### Warm-end curve fallback uses the baseline seed
 
@@ -126,33 +92,21 @@ This spec verifies the time parser accepts valid HH:MM strings, rejects out-of-r
 
 This spec verifies the tariff window check includes both boundaries (start and end inclusive), rejects times outside the window, and returns false when window strings are unparseable.
 
-### weekday_name covers all seven days
-
-This spec verifies the weekday-to-string mapping returns the correct English day name for all seven weekdays, preventing silent eBUS register misaddressing.
-
 ### sorted_cosy_windows returns windows in time order
 
 This spec verifies that Cosy windows are sorted by start time regardless of config file ordering, so tariff classification iterates windows in the expected sequence.
-
-### morning_dhw_windows_enabled excludes waking-end window
-
-This spec verifies that the morning DHW filter drops the Cosy window whose end time matches waking_start and keeps all others, controlling which timer slots are written to the VRC 700.
 
 ### hours_until_time is always in 0 to 24 range
 
 This property test verifies across random time pairs that hours_until_time is always non-negative and strictly less than 24, and returns zero when now equals target.
 
-### predict_t1 always decays from initial value
-
-This property test verifies across random initial temperatures and time gaps that the predicted cylinder-top temperature never exceeds the starting value, matching the constant-rate decay model.
-
 ### Forecast cache fetches requested hour from API response
 
 This spec verifies that forecast refresh stores the hourly API response and returns the requested hour from the cached result.
 
-### Forecast refresh failure keeps stale cache
+### Forecast refresh failure rejects stale or wrong-day cache
 
-This spec verifies that when a forecast refresh fails, the controller keeps serving any stale cached hour instead of going blind immediately.
+A failed refresh cannot serve stale forecast data, nor may a matching hour from another day be used.
 
 ### Forecast branch uses forecast temperature and solar
 
@@ -162,53 +116,17 @@ This spec verifies that the forecast-driven controller branch feeds forecast out
 
 This spec verifies that the controller's built-in default configuration stays internally consistent and within expected operational bounds, so startup without overrides does not begin from nonsense parameters.
 
-### Activating from monitor-only clears DHW timer dedup state
-
-This spec verifies that moving from `MonitorOnly` back to an active mode clears the remembered DHW timer weekday/enable flags so the controller re-evaluates morning timer fallback rails on resume.
-
-### Active-to-active mode changes keep DHW timer dedup state
-
-This spec verifies that changing between active modes does not clear the remembered DHW timer weekday/enable flags, because only disabled or monitor-only activation should force a fresh timer rewrite pass.
-
 ## Controller tariff and timer helpers
 
-These tests pin the tariff-window and DHW timer helper rules that keep fallback rails aligned with the live scheduling logic.
+These tests pin retained tariff-window classification; the controller no longer writes DHW fallback timers.
 
 ### Tariff period classification follows sorted windows
 
 This spec verifies that tariff classification sorts configured Cosy and peak windows before labelling the current period, so unsorted runtime/API data still maps to the correct Cosy slot.
 
-### DHW slot mapping respects tariff boundaries
-
-This spec verifies that DHW scheduling maps overnight, Cosy, and non-Cosy gaps to the expected slot keys at the tariff boundaries.
-
-### Morning DHW timer skip uses dash-colon padding
-
-This spec verifies that disabling the morning fallback timer removes that window and that any end-of-day evening slot is encoded as `-:-`, with unused slots also padded as `-:-` to match VRC 700 eBUS semantics.
-
 ### Midnight tariff-window end normalizes for runtime matching
 
 This spec verifies that any imported tariff window ending at `00:00` is normalized to a same-day runtime end (`23:59`) before controller slot matching, so the evening Cosy slot still matches times like 22:30.
-
-### Midnight tariff-window end encodes as dash-colon for eBUS writes
-
-This spec verifies that any end-of-day tariff/timer window is encoded as `-:-` before VRC 700 timer writes, whether it still appears as raw `00:00` or has already been normalized to same-day `23:59` for runtime matching.
-
-### DHW timer weekday rolls after waking
-
-This spec verifies that timer rewrites target the current weekday before waking time and the next weekday afterwards, so fallback rails are written for the correct morning.
-
-### Timer dedup skips unchanged morning rewrite state
-
-This spec verifies that when the computed weekday and morning-enabled flag match the remembered timer state, the controller skips the eBUS write instead of needlessly rewriting the same fallback rails.
-
-### Timer write failures clear dedup state for retry
-
-This spec verifies that an eBUS write result containing `ERR:` clears the remembered timer weekday/enable state so the next controller tick retries the fallback-rail write.
-
-### T1 prediction wraps across midnight
-
-This spec verifies that cylinder-top decay prediction uses elapsed hours across midnight rather than going negative or resetting at 00:00.
 
 ## Thermal solver
 
