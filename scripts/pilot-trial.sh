@@ -8,6 +8,7 @@ Usage: bash scripts/pilot-trial.sh COMMAND
   start MODE VERIFIED_FROM EVIDENCE    Create the single trial and its first period
   close VERIFIED_UNTIL EVIDENCE        End attribution (exclusive boundary)
   open MODE VERIFIED_FROM EVIDENCE     Start the next verified period after close
+  finish                              End the study only after verified Vaillant hand-back
   feedback ID OBSERVED_AT [NOTE]       Record an Aldora cold observation
   latest [AT]                          Attribution and latest evidence as of AT
   report [FROM UNTIL]                   Compare recorded periods, excluding unverified gaps
@@ -61,6 +62,16 @@ SQL
         "${pg[@]}" -v at="$1" -v evidence="$2" <<'SQL'
 SET TIME ZONE 'UTC';
 SELECT * FROM pilot_trial.close_period(:'at', :'evidence');
+SQL
+        ;;
+    finish)
+        (( $# == 0 )) || die 'finish takes no arguments; first return to Vaillant'
+        # Does not command a handover. Fail rather than ending an adaptive period.
+        evidence=$(bash "$(dirname "$0")/verify-vaillant-period.sh" --save)
+        at=$(printf '%s\n' "$evidence" | awk -F '\t' '$2=="verified" && $3=="vaillant"{print $1}')
+        timestamp "$at"
+        "${pg[@]}" -v at="$at" <<'SQL'
+SELECT pilot_trial.finish(:'at', 'Operator ended trial after verified Vaillant read-back');
 SQL
         ;;
     feedback)

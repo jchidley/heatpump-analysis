@@ -69,6 +69,8 @@ CREATE TABLE public.zigbee (
 CREATE TABLE public.ebusd_poll (
     time timestamptz, field text, value double precision, PRIMARY KEY (time, field)
 );
+CREATE TABLE public.ebusd_poll_text (time timestamptz,field text,value text);
+CREATE TABLE public.multical(time timestamptz,dhw_volume_v1 double precision);
 CREATE TABLE public.adaptive_heating_mvp (time timestamptz, mode text, action text);
 SELECT create_hypertable('heatpump', 'time');
 SELECT create_hypertable('emonth', 'time');
@@ -94,6 +96,12 @@ INSERT INTO ebusd_poll VALUES
 INSERT INTO adaptive_heating_mvp VALUES
     ('2024-10-27 07:01Z', 'observe', 'hold'),
     ('2024-10-28 07:01Z', 'active', 'hold');
+INSERT INTO ebusd_poll_text VALUES
+    ('2024-10-28 07:01Z','Statuscode','Warm_Water_Compressor_active'),
+    ('2024-10-28 07:03Z','Statuscode','Heating_Compressor_active');
+INSERT INTO multical VALUES
+    ('2024-10-28 07:00Z',100),('2024-10-28 07:00:10Z',100),
+    ('2024-10-28 07:00:20Z',110),('2024-10-28 07:03Z',200);
 INSERT INTO heatpump VALUES
     ('2024-10-27 00:00Z', 90), ('2024-10-27 00:00:30Z', 90.1),
     ('2024-10-27 00:01Z', 90.1),
@@ -184,6 +192,8 @@ has "$tmp/report" 'gap|2024-10-28 00:05:00+00|'
 has "$tmp/report" '|unverified|unverified|—|—|—|'
 has "$tmp/report" "|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:00:00+00|18|$note"
 
+has "$tmp/report" '|adaptive|carryover|2|0|1|10.0|2|1'
+
 # A measured zero with coverage must not be displayed as missing.
 cli report 2024-10-27T00:00:30Z 2024-10-27T00:01:01Z >"$tmp/zero"
 has "$tmp/zero" '|vaillant|carryover|2024-10-27 00:00:30+00|2024-10-27 00:01:01+00|0.01|0.000|96.8|0|'
@@ -204,4 +214,8 @@ has "$tmp/adjacent" '|vaillant|carryover|2024-10-28 07:05:00+00|'
 cli report 2024-10-27T00:00:00Z 2024-10-27T07:00:00Z >"$tmp/dst"
 has "$tmp/dst" '|vaillant|carryover|night|420|2|418|19.50|19.00|1|—'
 
+p -qAt -c "select pilot_trial.finish('2024-10-28 07:15Z','Temporal test fixture');" >/dev/null
+reject open adaptive 2024-10-28T07:30:00Z 'After finish'
+cli latest 2024-10-28T07:16:00Z > "$tmp/ended"
+has "$tmp/ended" '|ended|'
 echo 'Pilot trial integration checks passed (disposable TimescaleDB).'

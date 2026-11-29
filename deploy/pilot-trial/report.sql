@@ -166,4 +166,32 @@ LEFT JOIN LATERAL (
 WHERE f.observed_at >= :'report_from'::timestamptz AND f.observed_at < :'report_until'::timestamptz
 ORDER BY f.observed_at, f.observation_id;
 
+\echo 'Fixed Vaillant timer opportunities (London 04–07, 13–16, 22–end of day); not predicted charge durations.'
+WITH slices AS (
+    SELECT period_start, mode, phase,greatest(from_at, :'report_from'::timestamptz) AS a,
+           least(until_at, :'report_until'::timestamptz) AS b
+    FROM pilot_trial.comparison_windows
+), minutes AS (
+    SELECT s.period_start,s.phase,date_trunc('minute',p.time) AS slot,
+           bool_or(p.value='Warm_Water_Compressor_active') AS compressor
+    FROM slices s JOIN public.ebusd_poll_text p ON p.time>=s.a AND p.time<s.b
+    WHERE p.field='Statuscode' AND (p.value LIKE 'Heating_%' OR p.value LIKE 'Warm_Water_%'
+          OR p.value LIKE '%Defrost%' OR p.value='Standby')
+    GROUP BY 1,2,3
+)
+SELECT s.period_start,s.mode,s.phase,count(m.slot) AS observed_status_minutes,
+       count(m.slot) FILTER (WHERE m.compressor AND extract(hour FROM m.slot AT TIME ZONE 'Europe/London') IN (4,5,6,13,14,15,22,23)) AS dhw_inside_window_samples,
+       count(m.slot) FILTER (WHERE m.compressor AND extract(hour FROM m.slot AT TIME ZONE 'Europe/London') NOT IN (4,5,6,13,14,15,22,23)) AS dhw_outside_window_samples,
+       round(v.litres::numeric,1) AS observed_register_advance_l,v.meter_pairs,v.meter_breaks
+FROM slices s LEFT JOIN minutes m USING(period_start,phase)
+CROSS JOIN LATERAL (
+    WITH pairs AS (
+        SELECT time-lag(time) OVER w AS dt,dhw_volume_v1-lag(dhw_volume_v1) OVER w AS dv
+        FROM public.multical WHERE time>=s.a AND time<s.b WINDOW w AS (ORDER BY time)
+    )
+    SELECT sum(dv) FILTER (WHERE dt BETWEEN interval '0.000001s' AND interval '25s' AND dv>=0 AND dv<'Infinity') AS litres,
+           count(*) FILTER (WHERE dt BETWEEN interval '0.000001s' AND interval '25s' AND dv>=0 AND dv<'Infinity') AS meter_pairs,
+           count(*) FILTER (WHERE dt IS NOT NULL AND (dt>interval '25s' OR dv<0 OR dv IS NULL OR dv>='Infinity')) AS meter_breaks FROM pairs
+) v WHERE s.a<s.b
+GROUP BY s.period_start,s.mode,s.phase,s.a,v.litres,v.meter_pairs,v.meter_breaks ORDER BY s.a;
 COMMIT;

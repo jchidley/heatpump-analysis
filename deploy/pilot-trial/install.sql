@@ -8,6 +8,10 @@ CREATE TABLE IF NOT EXISTS pilot_trial.trial (
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+-- Additive migration for the already-running November pilot.
+ALTER TABLE pilot_trial.trial ADD COLUMN IF NOT EXISTS finished_at timestamptz
+    CHECK (isfinite(finished_at));
+
 CREATE TABLE IF NOT EXISTS pilot_trial.period (
     started_at timestamptz PRIMARY KEY CHECK (isfinite(started_at)),
     trial boolean NOT NULL DEFAULT true REFERENCES pilot_trial.trial(singleton),
@@ -64,6 +68,9 @@ BEGIN
             RAISE EXCEPTION 'A period already starts at % with different details', p_at;
         END IF;
         RETURN prior;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pilot_trial.trial WHERE finished_at IS NOT NULL) THEN
+        RAISE EXCEPTION 'This trial has been ended by the operator';
     END IF;
     IF p_initial AND first_start IS NOT NULL THEN
         RAISE EXCEPTION 'The trial already exists: use close/open to record another period';
@@ -137,6 +144,25 @@ BEGIN
 END;
 $$;
 
+-- Manual end is distinct from returning to Vaillant for another control day.
+-- Only a verified, open Vaillant period may finish the study. All timestamps,
+-- checks and the close share the same row lock as other ledger transitions.
+CREATE OR REPLACE FUNCTION pilot_trial.finish(p_at timestamptz, p_evidence text)
+RETURNS timestamptz LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE done timestamptz;
+BEGIN
+    SELECT finished_at INTO done FROM pilot_trial.trial WHERE singleton FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'No trial to finish'; END IF;
+    IF done IS NOT NULL THEN RETURN done; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pilot_trial.period WHERE ended_at IS NULL AND mode='vaillant') THEN
+        RAISE EXCEPTION 'Verify hand-back and open a Vaillant period before ending the trial';
+    END IF;
+    PERFORM pilot_trial.close_period(p_at,p_evidence);
+    UPDATE pilot_trial.trial SET finished_at=p_at WHERE singleton;
+    RETURN p_at;
+END;
+$$;
+
 CREATE OR REPLACE VIEW pilot_trial.timeline AS
 WITH ordered AS (
     SELECT *, lead(started_at) OVER (ORDER BY started_at) AS next_start
@@ -148,7 +174,8 @@ FROM ordered
 UNION ALL
 SELECT ended_at, next_start, 'unverified', NULL, NULL, NULL
 FROM ordered
-WHERE ended_at IS NOT NULL AND (next_start IS NULL OR ended_at < next_start);
+WHERE ended_at IS NOT NULL AND (next_start IS NULL OR ended_at < next_start)
+  AND NOT EXISTS (SELECT 1 FROM pilot_trial.trial WHERE finished_at = ended_at);
 
 CREATE OR REPLACE VIEW pilot_trial.comparison_windows AS
 SELECT p.from_at AS period_start, p.mode, part.phase, part.from_at, part.until_at

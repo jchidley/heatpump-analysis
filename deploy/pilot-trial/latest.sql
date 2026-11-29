@@ -12,7 +12,8 @@ DO $$ BEGIN RAISE EXCEPTION 'Latest AT must be at or before now'; END $$;
 \endif
 
 SELECT :'as_of'::timestamptz AS as_of,
-       COALESCE(p.mode, 'unassigned') AS recorded_mode,
+       CASE WHEN EXISTS(SELECT 1 FROM pilot_trial.trial WHERE finished_at<=:'as_of'::timestamptz)
+            THEN 'ended' ELSE COALESCE(p.mode, 'unassigned') END AS recorded_mode,
        CASE WHEN p.mode = 'unverified' THEN 'unverified'
             WHEN p.mode IS NULL THEN 'unassigned'
             WHEN :'as_of'::timestamptz < p.carryover_until THEN 'carryover'

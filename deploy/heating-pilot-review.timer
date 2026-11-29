@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily review at the anniversary of the verified first control period
+
+[Timer]
+OnCalendar=*-*-* 13:27:30 UTC
+AccuracySec=5s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
