@@ -8,10 +8,15 @@ Type=simple
 User=jack
 WorkingDirectory=/home/jack/adaptive-heating-mvp
 Environment=RUST_LOG=adaptive_heating_mvp=info
+Environment=TZ=Europe/London
 Environment=PATH=/home/jack/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-/etc/adaptive-heating-mvp.env
 ExecStart=/home/jack/adaptive-heating-mvp/target/release/adaptive-heating-mvp --config /home/jack/adaptive-heating-mvp/model/adaptive-heating-mvp.toml run
-ExecStop=/home/jack/adaptive-heating-mvp/target/release/adaptive-heating-mvp --config /home/jack/adaptive-heating-mvp/model/adaptive-heating-mvp.toml restore-baseline
+# SIGTERM closes writer admission and drains in-process writes before handback.
+# If the process was killed or handback failed, retry only a pending recovery
+# after systemd has stopped the service process.
+ExecStopPost=/home/jack/adaptive-heating-mvp/target/release/adaptive-heating-mvp --config /home/jack/adaptive-heating-mvp/model/adaptive-heating-mvp.toml recover-baseline
+TimeoutStopSec=120
 Restart=on-failure
 RestartSec=5
 

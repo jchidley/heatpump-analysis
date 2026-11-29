@@ -1,15 +1,18 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Json;
-use chrono::{DateTime, Datelike, Local, NaiveTime, Timelike, Utc, Weekday};
+use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, Timelike, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use heatpump_analysis::octopus_tariff::CachedTariffWindows;
 use postgres::{Client as PgClient, NoTls};
@@ -36,8 +39,10 @@ struct Cli {
 enum Commands {
     /// Run the V2 service
     Run,
-    /// Restore the known-good baseline immediately
+    /// Verify/restore the heating baseline with the service stopped
     RestoreBaseline,
+    /// Recover unfinished heating handback after the service has exited
+    RecoverBaseline,
     /// Print current runtime snapshot (structured by default; use --human for operator view)
     Status {
         /// Human-oriented summary output
@@ -243,6 +248,7 @@ fn dirs_or_fallback() -> PathBuf {
         })
         .unwrap_or_else(|| PathBuf::from("/tmp/adaptive-heating-mvp"))
 }
+#[cfg(test)]
 fn default_dhw_cosy_windows() -> Vec<TimeWindow> {
     // Fallback used only when the Octopus API is unreachable at startup.
     // Normally overridden at runtime from CachedTariffWindows.
@@ -296,7 +302,6 @@ impl Default for ModelConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ForecastHour {
     time: String,
-    hour: u32,
     temperature_c: f64,
     humidity_pct: f64,
     direct_radiation_w_m2: f64,
@@ -309,7 +314,11 @@ struct ForecastCache {
 }
 
 fn fetch_forecast(client: &Client, url: &str) -> Result<Vec<ForecastHour>> {
-    let resp = client.get(url).timeout(Duration::from_secs(10)).send()?;
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()?
+        .error_for_status()?;
     let body: serde_json::Value = resp.json()?;
     let times = body["hourly"]["time"]
         .as_array()
@@ -326,17 +335,24 @@ fn fetch_forecast(client: &Client, url: &str) -> Result<Vec<ForecastHour>> {
 
     let mut hours = Vec::new();
     for i in 0..times.len() {
-        let time_str = times[i].as_str().unwrap_or_default().to_string();
-        let hour: u32 = time_str
-            .get(11..13)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let Some((time, temperature_c, humidity_pct, direct_radiation_w_m2)) = (|| {
+            let time = times[i].as_str()?;
+            let _ = NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M").ok()?;
+            let temp = temps.get(i)?.as_f64()?;
+            let rh = rhs.get(i)?.as_f64()?;
+            let rad = rads.get(i)?.as_f64()?;
+            ((-35.0..=45.0).contains(&temp)
+                && (0.0..=100.0).contains(&rh)
+                && (0.0..=1400.0).contains(&rad))
+            .then_some((time, temp, rh, rad))
+        })() else {
+            continue;
+        };
         hours.push(ForecastHour {
-            time: time_str,
-            hour,
-            temperature_c: temps[i].as_f64().unwrap_or(10.0),
-            humidity_pct: rhs[i].as_f64().unwrap_or(75.0),
-            direct_radiation_w_m2: rads[i].as_f64().unwrap_or(0.0),
+            time: time.into(),
+            temperature_c,
+            humidity_pct,
+            direct_radiation_w_m2,
         });
     }
     Ok(hours)
@@ -411,6 +427,14 @@ enum Mode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RuntimeState {
+    /// Durable write-ahead marker: a crash may leave the VRC under adaptive control.
+    #[serde(default)]
+    needs_handback: bool,
+    #[serde(default)]
+    verified_at: Option<DateTime<Utc>>,
+    /// Never trusted across a restart or a mode transition.
+    #[serde(skip)]
+    target_deadline: Option<Instant>,
     mode: Mode,
     away_until: Option<DateTime<Utc>>,
     last_reason: String,
@@ -423,30 +447,47 @@ struct RuntimeState {
     /// True when Z1OpMode=off for coast (needs restore to night before heating)
     #[serde(default)]
     heating_off: bool,
-    /// Last weekday for which the controller rewrote the morning DHW timer.
-    #[serde(default)]
-    last_dhw_timer_weekday: Option<String>,
-    /// Whether the last rewritten morning DHW timer kept the 04:00–07:00 window.
-    #[serde(default)]
-    last_dhw_timer_morning_enabled: Option<bool>,
-    /// Last active DHW scheduler slot already launched via HwcSFMode=load.
-    #[serde(default)]
-    last_dhw_scheduler_slot: Option<String>,
 }
 
 impl Default for RuntimeState {
     fn default() -> Self {
         Self {
-            mode: Mode::Occupied,
+            mode: Mode::Disabled,
+            needs_handback: false,
+            verified_at: None,
+            target_deadline: None,
             away_until: None,
             last_reason: "default startup".to_string(),
             target_flow_c: None,
             last_calc_outside_c: None,
             heating_off: false,
-            last_dhw_timer_weekday: None,
-            last_dhw_timer_morning_enabled: None,
-            last_dhw_scheduler_slot: None,
         }
+    }
+}
+
+impl Mode {
+    fn is_active(self) -> bool {
+        matches!(self, Self::Occupied | Self::ShortAbsence | Self::AwayUntil)
+    }
+}
+
+impl RuntimeState {
+    fn clear_target(&mut self) {
+        self.target_flow_c = None;
+        self.target_deadline = None;
+    }
+
+    fn inner_target(&self, now: Instant) -> Option<f64> {
+        self.target_flow_c.filter(|v| {
+            self.mode.is_active()
+                && !self.heating_off
+                && valid_target_flow(*v)
+                && self.target_deadline.is_some_and(|deadline| now < deadline)
+        })
+    }
+
+    fn recovery_required(&self) -> bool {
+        self.needs_handback || self.mode.is_active() || self.heating_off
     }
 }
 
@@ -456,6 +497,23 @@ struct StatusResponse {
     away_until: Option<DateTime<Utc>>,
     last_reason: String,
     target_flow_c: Option<f64>,
+    handback_pending: bool,
+    verified_at: Option<DateTime<Utc>>,
+    write_scope: &'static str,
+}
+
+impl From<&RuntimeState> for StatusResponse {
+    fn from(state: &RuntimeState) -> Self {
+        Self {
+            mode: state.mode,
+            away_until: state.away_until,
+            last_reason: state.last_reason.clone(),
+            target_flow_c: state.inner_target(Instant::now()),
+            handback_pending: !state.mode.is_active() && state.recovery_required(),
+            verified_at: state.verified_at,
+            write_scope: "heating_only",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -508,6 +566,8 @@ struct AwayRequest {
 struct ServiceState {
     config: Config,
     runtime: Arc<Mutex<RuntimeState>>,
+    stopping: Arc<AtomicBool>,
+    ready_at: Instant,
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +690,7 @@ fn decision_write_row(entry: &DecisionLog) -> DecisionWriteRow {
 // Config helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn default_config() -> Config {
     Config {
         ebusd_host: "127.0.0.1".to_string(),
@@ -673,16 +734,9 @@ fn default_config() -> Config {
 }
 
 fn load_config(path: &Path) -> Result<Config> {
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let cfg = default_config();
-        fs::write(path, toml::to_string_pretty(&cfg)?)?;
-        return Ok(cfg);
-    }
-    let raw = fs::read_to_string(path)?;
-    Ok(toml::from_str(&raw)?)
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read controller config {}", path.display()))?;
+    toml::from_str(&raw).with_context(|| format!("parse controller config {}", path.display()))
 }
 
 fn ensure_parent(path: &Path) -> Result<()> {
@@ -693,16 +747,53 @@ fn ensure_parent(path: &Path) -> Result<()> {
 }
 
 fn load_runtime_state(path: &Path) -> Result<RuntimeState> {
-    if !path.exists() {
-        return Ok(RuntimeState::default());
-    }
-    Ok(toml::from_str(&fs::read_to_string(path)?)?)
+    // Missing state is passive. Unreadable/corrupt state fails closed.
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RuntimeState::default());
+        }
+        Err(error) => return Err(error).context("read controller state"),
+    };
+    let mut state: RuntimeState = toml::from_str(&raw).context("decode controller state")?;
+    state.clear_target();
+    Ok(state)
 }
 
 fn save_runtime_state(path: &Path, state: &RuntimeState) -> Result<()> {
     ensure_parent(path)?;
-    fs::write(path, toml::to_string_pretty(state)?)?;
+    // Under the process writer lock; never truncate the recovery marker in place.
+    let tmp = path.with_extension("toml.next");
+    let mut file = File::create(&tmp)?;
+    file.write_all(toml::to_string_pretty(state)?.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(tmp, path)?;
+    File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
     Ok(())
+}
+
+// Use a separate inode: the state file itself is atomically replaced.
+fn lock_controller(config: &Config) -> Result<File> {
+    let path = config.state_file.with_extension("writer.lock");
+    ensure_parent(&path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    file.try_lock().with_context(|| {
+        format!(
+            "cannot acquire {}: for a running service use POST /mode/disabled",
+            path.display()
+        )
+    })?;
+    Ok(file)
 }
 
 fn resolve_postgres_conninfo(config: &Config) -> Result<String> {
@@ -715,7 +806,14 @@ fn resolve_postgres_conninfo(config: &Config) -> Result<String> {
 }
 
 fn pg_client(conninfo: &str) -> Result<PgClient> {
-    PgClient::connect(conninfo, NoTls).context("connect postgres")
+    let mut config: postgres::Config = conninfo.parse().context("parse postgres conninfo")?;
+    config.connect_timeout(Duration::from_secs(3));
+    let options = format!(
+        "{} -c statement_timeout=5000",
+        config.get_options().unwrap_or("")
+    );
+    config.options(&options);
+    config.connect(NoTls).context("connect postgres")
 }
 
 fn quoted_identifier(ident: &str) -> String {
@@ -762,12 +860,14 @@ fn latest_topic_pg_route(topic: &str) -> Option<LatestTopicPgRoute<'_>> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 enum LatestMeasurementPgRoute<'a> {
     MulticalColumn { column: &'a str },
     EbusdPollValue { field: &'a str },
     DirectTableColumn { table: &'a str, column: &'a str },
 }
 
+#[cfg(test)]
 fn latest_measurement_pg_route<'a>(
     measurement: &'a str,
     field: &'a str,
@@ -809,48 +909,217 @@ fn lookback_cutoff(lookback: &str) -> Result<DateTime<Utc>> {
 // eBUS communication
 // ---------------------------------------------------------------------------
 
-fn ebusd_command(config: &Config, cmd: &str) -> Result<String> {
-    let addr = format!("{}:{}", config.ebusd_host, config.ebusd_port);
-    let socket = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow!("could not resolve ebusd address"))?;
-    let mut stream = TcpStream::connect_timeout(&socket, Duration::from_secs(3))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    stream.write_all(cmd.as_bytes())?;
-    stream.write_all(b"\n")?;
-    let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if !bytes.is_empty() {
-                    break;
+// Keep the raw command transport private. The only production wire-write API
+// takes one of these three space-heating settings; there is no generic writer.
+mod ebus {
+    use super::*;
+
+    const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) enum ZoneMode {
+        Auto,
+        Night,
+        Off,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) enum MinFlow {
+        Adaptive,
+        Baseline,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) enum Setting {
+        Curve(f64),
+        Zone(ZoneMode),
+        MinFlow(MinFlow),
+    }
+
+    impl Setting {
+        pub(super) fn fields(self) -> Result<(&'static str, String)> {
+            let (reg, value) = match self {
+                Self::Curve(curve) => {
+                    ensure!(valid_curve(curve), "invalid heating curve {curve}");
+                    ("Hc1HeatCurve", format!("{curve:.2}"))
                 }
-                return Err(err.into());
+                Self::Zone(mode) => (
+                    "Z1OpMode",
+                    match mode {
+                        ZoneMode::Auto => "auto",
+                        ZoneMode::Night => "night",
+                        ZoneMode::Off => "off",
+                    }
+                    .into(),
+                ),
+                Self::MinFlow(mode) => (
+                    "Hc1MinFlowTempDesired",
+                    match mode {
+                        MinFlow::Adaptive => "19",
+                        MinFlow::Baseline => "20",
+                    }
+                    .into(),
+                ),
+            };
+            Ok((reg, value))
+        }
+
+        fn matches(self, current: &str, expected: &str) -> Result<bool> {
+            match self {
+                Self::Curve(_) | Self::MinFlow(_) => {
+                    let current: f64 = current.parse().context("invalid numeric eBUS readback")?;
+                    let valid = match self {
+                        Self::Curve(_) => valid_curve(current),
+                        _ => (0.0..=45.0).contains(&current),
+                    };
+                    ensure!(valid, "out-of-range eBUS readback {current}");
+                    Ok((current - expected.parse::<f64>()?).abs() < 0.005)
+                }
+                Self::Zone(_) => {
+                    ensure!(
+                        matches!(current, "off" | "auto" | "day" | "night"),
+                        "invalid zone mode readback {current:?}"
+                    );
+                    Ok(current == expected)
+                }
             }
-            Err(err) => return Err(err.into()),
+        }
+
+        // A forced read is required even when the current value already matches.
+        // Never send a blind write after a missing or invalid pre-read.
+        pub(super) fn ensure(self, config: &Config) -> Result<String> {
+            self.ensure_before(config, None)
+        }
+
+        pub(super) fn ensure_before(
+            self,
+            config: &Config,
+            deadline: Option<Instant>,
+        ) -> Result<String> {
+            let (reg, value) = self.fields()?;
+            let read = || read(config, "700", reg).with_context(|| format!("read {reg}"));
+            if self
+                .matches(&read()?, &value)
+                .with_context(|| format!("read {reg}"))?
+            {
+                return Ok(format!("{reg}={value} (verified, unchanged)"));
+            }
+            ensure!(
+                deadline.is_none_or(|deadline| Instant::now() < deadline),
+                "control inputs expired before writing {reg}"
+            );
+            let reply = command(config, &format!("write -c 700 {reg} {value}"), deadline)
+                .with_context(|| format!("write {reg}={value}"))?;
+            ensure!(
+                reply == "done",
+                "write {reg}={value}: unexpected acknowledgement {reply:?}"
+            );
+            let actual = read()?;
+            ensure!(
+                self.matches(&actual, &value)
+                    .with_context(|| format!("verify {reg}"))?,
+                "verify {reg}: expected {value}, got {actual:?}"
+            );
+            Ok(format!("{reg}={value} (verified, written)"))
+        }
+
+        pub(super) fn verify(self, config: &Config) -> Result<()> {
+            let (reg, value) = self.fields()?;
+            let actual = read(config, "700", reg).with_context(|| format!("read {reg}"))?;
+            ensure!(
+                self.matches(&actual, &value)
+                    .with_context(|| format!("verify {reg}"))?,
+                "verify {reg}: expected {value}, got {actual:?}"
+            );
+            Ok(())
         }
     }
-    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+
+    fn command(config: &Config, cmd: &str, deadline: Option<Instant>) -> Result<String> {
+        let socket = (config.ebusd_host.as_str(), config.ebusd_port)
+            .to_socket_addrs()?
+            .next()
+            .context("could not resolve ebusd address")?;
+        let mut stream = TcpStream::connect_timeout(&socket, IO_TIMEOUT)?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        ensure!(
+            deadline.is_none_or(|deadline| Instant::now() < deadline),
+            "control inputs expired while opening eBUS connection"
+        );
+        stream.write_all(format!("{cmd}\n").as_bytes())?;
+        stream.shutdown(Shutdown::Write)?;
+
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "incomplete ebusd reply");
+            stream.set_read_timeout(Some(remaining))?;
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+            ensure!(bytes.len() <= 4096, "oversized ebusd reply");
+        }
+        let reply = std::str::from_utf8(&bytes)?.trim();
+        ensure!(
+            !reply.is_empty()
+                && reply.lines().count() == 1
+                && !reply.to_ascii_uppercase().starts_with("ERR"),
+            "invalid ebusd reply {reply:?}"
+        );
+        Ok(reply.into())
+    }
+
+    pub(super) fn read(
+        config: &Config,
+        circuit: &'static str,
+        reg: &'static str,
+    ) -> Result<String> {
+        ensure!(
+            matches!(circuit, "700" | "hmu")
+                && !reg.is_empty()
+                && reg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid eBUS read address"
+        );
+        command(config, &format!("read -f -c {circuit} {reg}"), None)
+    }
 }
 
-fn ebusd_read(config: &Config, circuit: &str, reg: &str) -> Result<String> {
-    ebusd_command(config, &format!("read -f -c {circuit} {reg}"))
-}
-
-fn ebusd_write(config: &Config, circuit: &str, reg: &str, value: &str) -> Result<String> {
-    ebusd_command(config, &format!("write -c {circuit} {reg} {value}"))
-}
+use ebus::{read as ebusd_read, MinFlow, Setting, ZoneMode};
 
 fn parse_f64(s: Result<String>) -> Option<f64> {
-    s.ok()?.trim().parse::<f64>().ok()
+    s.ok()?.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+}
+
+fn valid_curve(value: f64) -> bool {
+    // The on-wire value is a float and ebusd may print more than two decimals.
+    (CURVE_FLOOR - 0.0001..=CURVE_CEILING + 0.0001).contains(&value)
+}
+
+fn valid_target_flow(value: f64) -> bool {
+    (19.0..=45.0).contains(&value)
+}
+
+fn heating_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some(
+            "Standby"
+                | "Heating_Compressor_active"
+                | "Heating_Compressor_blocked"
+                | "Heating_Compressor_shutdown"
+                | "Heating_Overrun"
+                | "Heating_Prerun"
+        )
+    )
+}
+
+fn outside_temperature(config: &Config) -> Option<f64> {
+    parse_f64(ebusd_read(config, "700", "DisplayedOutsideTemp"))
+        .filter(|v| (-35.0..=45.0).contains(v))
 }
 
 // ---------------------------------------------------------------------------
@@ -916,67 +1185,73 @@ fn query_latest_room_temp(client: &Client, config: &Config, topic: &str) -> Resu
     query_latest_topic_value(client, config, topic, latest_topic_field(topic), "-2h")
 }
 
+const ROOM_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+const SAMPLE_MAX_AGE: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy)]
+struct RoomSample {
+    time: DateTime<Utc>,
+    temperature: f64,
+}
+
+impl RoomSample {
+    fn remaining(self, now: DateTime<Utc>) -> Option<Duration> {
+        if !(5.0..=40.0).contains(&self.temperature) {
+            return None;
+        }
+        let age = (now - self.time).to_std().ok()?;
+        ROOM_MAX_AGE.checked_sub(age).filter(|ttl| !ttl.is_zero())
+    }
+}
+
+fn control_room_sample(config: &Config) -> Result<RoomSample> {
+    let topic = &config.topics.leather_temp;
+    let route = latest_topic_pg_route(topic).context("unsupported Leather topic")?;
+    let conninfo = resolve_postgres_conninfo(config)?;
+    let mut pg = pg_client(&conninfo)?;
+    let cutoff = Utc::now() - chrono::TimeDelta::from_std(ROOM_MAX_AGE)?;
+    // Do not skip a latest NULL/invalid sample in favour of an older one.
+    let row = match route {
+        LatestTopicPgRoute::ZigbeeTemperature { device } => pg.query_opt(
+            "SELECT time, temperature FROM zigbee WHERE device = $1 AND time >= $2
+             ORDER BY time DESC, (temperature IS NULL) DESC LIMIT 1",
+            &[&device, &cutoff],
+        ),
+        LatestTopicPgRoute::EmonthColumn { column } => {
+            let column = quoted_identifier(column);
+            pg.query_opt(
+                &format!(
+                    "SELECT time, {column} FROM emonth WHERE time >= $1
+                 ORDER BY time DESC, ({column} IS NULL) DESC LIMIT 1"
+                ),
+                &[&cutoff],
+            )
+        }
+        _ => anyhow::bail!("invalid Leather temperature source {topic}"),
+    }
+    .context("read Leather temperature")?
+    .context("no recent Leather sample")?;
+    let sample = RoomSample {
+        time: row.try_get(0)?,
+        temperature: row
+            .try_get::<_, Option<f64>>(1)?
+            .context("missing Leather temperature")?,
+    };
+    ensure!(
+        sample.remaining(Utc::now()).is_some(),
+        "invalid or stale Leather sample"
+    );
+    Ok(sample)
+}
+
 /// Query latest DHW T1 (cylinder top) from TimescaleDB Multical data.
 /// Uses the emon-style value-field semantics, not zigbee temperature routing.
 fn query_latest_dhw_t1(client: &Client, config: &Config) -> Result<Option<f64>> {
     query_latest_topic_value(client, config, &config.topics.dhw_t1, "value", "-2h")
 }
 
-fn query_latest_measurement_value(
-    _client: &Client,
-    config: &Config,
-    measurement: &str,
-    field: &str,
-    lookback: &str,
-) -> Result<Option<f64>> {
-    let conninfo = resolve_postgres_conninfo(config)?;
-    query_latest_measurement_value_pg(&conninfo, measurement, field, lookback)
-}
-
-fn query_latest_measurement_value_pg(
-    conninfo: &str,
-    measurement: &str,
-    field: &str,
-    lookback: &str,
-) -> Result<Option<f64>> {
-    let cutoff = lookback_cutoff(lookback)?;
-    let mut pg = pg_client(conninfo)?;
-
-    if (measurement, field) == ("dhw", "remaining_litres") {
-        return query_latest_dhw_remaining_pg(&mut pg, cutoff);
-    }
-
-    match latest_measurement_pg_route(measurement, field) {
-        LatestMeasurementPgRoute::MulticalColumn { column } => {
-            let sql = format!(
-                "SELECT {column} FROM multical WHERE time >= $1 AND {column} IS NOT NULL ORDER BY time DESC LIMIT 1",
-                column = quoted_identifier(column)
-            );
-            pg.query_opt(&sql, &[&cutoff])
-                .map(|row| row.map(|r| r.get::<_, f64>(0)))
-                .with_context(|| format!("query measurement {measurement}.{field} latest value"))
-        }
-        LatestMeasurementPgRoute::EbusdPollValue { field } => pg
-            .query_opt(
-                "SELECT value FROM ebusd_poll WHERE field = $1 AND time >= $2 AND value IS NOT NULL ORDER BY time DESC LIMIT 1",
-                &[&field, &cutoff],
-            )
-            .map(|row| row.map(|r| r.get::<_, f64>(0)))
-            .with_context(|| format!("query measurement {measurement}.{field} latest value")),
-        LatestMeasurementPgRoute::DirectTableColumn { table, column } => {
-            let sql = format!(
-                "SELECT {column} FROM {table} WHERE time >= $1 AND {column} IS NOT NULL ORDER BY time DESC LIMIT 1",
-                column = quoted_identifier(column),
-                table = table
-            );
-            pg.query_opt(&sql, &[&cutoff])
-                .map(|row| row.map(|r| r.get::<_, f64>(0)))
-                .with_context(|| format!("query measurement {measurement}.{field} latest value"))
-        }
-    }
-}
-
 // A NULL row explicitly revokes trust; never skip it in favour of an older value.
+#[cfg(test)]
 fn query_latest_dhw_remaining_pg(pg: &mut PgClient, cutoff: DateTime<Utc>) -> Result<Option<f64>> {
     let row = pg
         .query_opt(
@@ -993,6 +1268,7 @@ fn query_latest_dhw_remaining_pg(pg: &mut PgClient, cutoff: DateTime<Utc>) -> Re
     Ok(valid_remaining_litres(litres))
 }
 
+#[cfg(test)]
 fn valid_remaining_litres(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && *v >= 0.0)
 }
@@ -1098,15 +1374,6 @@ fn normalize_window_end_for_runtime(end: &str) -> String {
     }
 }
 
-fn normalize_window_end_for_ebus(end: &str) -> String {
-    let end = end.trim();
-    if end == "00:00" || end == "23:59" {
-        "-:-".to_string()
-    } else {
-        end.to_string()
-    }
-}
-
 fn normalized_time_window_for_runtime(window: &TimeWindow) -> TimeWindow {
     TimeWindow {
         start: window.start.clone(),
@@ -1179,179 +1446,39 @@ fn hours_until_time(now: NaiveTime, target: NaiveTime) -> f64 {
     }
 }
 
-fn predict_t1_at_time(current_t1_c: f64, now: NaiveTime, target: NaiveTime) -> f64 {
-    current_t1_c - hours_until_time(now, target) * DHW_T1_DECAY_C_PER_H
-}
-
-fn weekday_name(weekday: Weekday) -> &'static str {
-    match weekday {
-        Weekday::Mon => "Monday",
-        Weekday::Tue => "Tuesday",
-        Weekday::Wed => "Wednesday",
-        Weekday::Thu => "Thursday",
-        Weekday::Fri => "Friday",
-        Weekday::Sat => "Saturday",
-        Weekday::Sun => "Sunday",
-    }
-}
-
-fn target_dhw_timer_weekday(now: DateTime<Local>, waking: NaiveTime) -> Weekday {
-    if now.time() < waking {
-        now.weekday()
-    } else {
-        now.weekday().succ()
-    }
-}
-
-fn morning_dhw_windows_enabled(config: &Config) -> Vec<TimeWindow> {
-    let waking = parse_time(&config.model.waking_start)
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(7, 0, 0).unwrap());
-    sorted_cosy_windows(config)
-        .into_iter()
-        .filter(|window| parse_time(&window.end) != Some(waking))
-        .collect()
-}
-
-fn dhw_timer_payload(config: &Config, morning_enabled: bool) -> String {
-    let mut windows = sorted_cosy_windows(config);
-    if !morning_enabled {
-        windows = morning_dhw_windows_enabled(config);
-    }
-
-    let mut parts = Vec::with_capacity(6);
-    for window in windows.into_iter().take(3) {
-        parts.push(window.start);
-        parts.push(normalize_window_end_for_ebus(&window.end));
-    }
-    while parts.len() < 6 {
-        parts.push("-:-".to_string());
-    }
-    parts.join(";")
-}
-
-fn sync_morning_dhw_timer(
-    config: &Config,
-    state: &mut RuntimeState,
-    now: DateTime<Local>,
-    dhw_t1: Option<f64>,
-) -> Result<Option<String>> {
-    let waking = parse_time(&config.model.waking_start)
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(7, 0, 0).unwrap());
-    let Some(t1) = dhw_t1 else {
-        return Ok(None);
-    };
-
-    let predicted_t1 = predict_t1_at_time(t1, now.time(), waking);
-    let morning_enabled = predicted_t1 < config.dhw.charge_trigger_c;
-    let weekday = target_dhw_timer_weekday(now, waking);
-    let weekday_name = weekday_name(weekday).to_string();
-
-    if state.last_dhw_timer_weekday.as_deref() == Some(weekday_name.as_str())
-        && state.last_dhw_timer_morning_enabled == Some(morning_enabled)
-    {
-        return Ok(None);
-    }
-
-    let payload = dhw_timer_payload(config, morning_enabled);
-    let register = format!("HwcTimer_{weekday_name}");
-    let result = ebusd_write(config, "700", &register, &payload)?;
-
-    // Only update dedup state if the write didn't return an error.
-    // On failure, we must retry on the next tick.
-    let write_ok = !result.to_uppercase().contains("ERR:");
-    if write_ok {
-        state.last_dhw_timer_weekday = Some(weekday_name.clone());
-        state.last_dhw_timer_morning_enabled = Some(morning_enabled);
-    } else {
-        warn!(
-            "DHW timer write failed ({}), will retry next tick: {}",
-            result, register
-        );
-        // Clear dedup state so next tick retries
-        state.last_dhw_timer_weekday = None;
-        state.last_dhw_timer_morning_enabled = None;
-    }
-
-    Ok(Some(format!(
-        "{}={} -> {} (predicted T1 at {} {:.1}°C => morning window {})",
-        register,
-        payload,
-        result,
-        waking.format("%H:%M"),
-        predicted_t1,
-        if morning_enabled {
-            "enabled"
-        } else {
-            "skipped"
-        }
-    )))
-}
-
-// ---------------------------------------------------------------------------
-// Reinitialize eBUS for active control (same as startup sequence)
-// ---------------------------------------------------------------------------
-
-fn reinitialize_ebus(config: &Config) -> Result<Vec<String>> {
-    let mut results = Vec::new();
-    results.push(format!(
-        "Z1OpMode=night -> {}",
-        ebusd_write(config, "700", "Z1OpMode", "night")?
-    ));
-    results.push(format!(
-        "Hc1MinFlowTempDesired=19 -> {}",
-        ebusd_write(config, "700", "Hc1MinFlowTempDesired", "19")?
-    ));
-    Ok(results)
-}
-
-// Baseline restore (Phase 1a: only Z1OpMode + Hc1HeatCurve)
-// ---------------------------------------------------------------------------
-
+// Handback changes only the three registers owned by adaptive space heating.
+// Put the zone back in timer-driven auto even if a different register fails.
 fn restore_baseline(config: &Config) -> Result<Vec<String>> {
     let mut results = Vec::new();
-    results.push(format!(
-        "Hc1HeatCurve={} -> {}",
-        config.baseline.hc1_heat_curve,
-        ebusd_write(
-            config,
-            "700",
-            "Hc1HeatCurve",
-            &config.baseline.hc1_heat_curve.to_string()
-        )?
-    ));
-    results.push(format!(
-        "Z1OpMode={} -> {}",
-        config.baseline.z1_op_mode,
-        ebusd_write(config, "700", "Z1OpMode", &config.baseline.z1_op_mode)?
-    ));
-    // Restore MinFlowTempDesired to VRC 700 default
-    results.push(format!(
-        "Hc1MinFlowTempDesired=20 -> {}",
-        ebusd_write(config, "700", "Hc1MinFlowTempDesired", "20")?
-    ));
-    results.push(format!(
-        "HwcSFMode=auto -> {}",
-        ebusd_write(config, "700", "HwcSFMode", "auto")?
-    ));
-    let payload = dhw_timer_payload(config, true);
-    for weekday in [
-        Weekday::Mon,
-        Weekday::Tue,
-        Weekday::Wed,
-        Weekday::Thu,
-        Weekday::Fri,
-        Weekday::Sat,
-        Weekday::Sun,
+    let mut failures = Vec::new();
+    for setting in [
+        Setting::Curve(config.baseline.hc1_heat_curve),
+        Setting::MinFlow(MinFlow::Baseline),
+        Setting::Zone(ZoneMode::Auto),
     ] {
-        let register = format!("HwcTimer_{}", weekday_name(weekday));
-        results.push(format!(
-            "{}={} -> {}",
-            register,
-            payload,
-            ebusd_write(config, "700", &register, &payload)?
-        ));
+        match setting.ensure(config) {
+            Ok(result) => results.push(result),
+            Err(error) => failures.push(format!("{error:#}")),
+        }
     }
+    ensure!(
+        failures.is_empty(),
+        "unverified heating handback: {}",
+        failures.join("; ")
+    );
     Ok(results)
+}
+
+fn reinitialize_ebus(config: &Config) -> Result<Vec<String>> {
+    // Set the zone mode last, after the safe initial curve and flow floor.
+    [
+        Setting::Curve(config.baseline.hc1_heat_curve),
+        Setting::MinFlow(MinFlow::Adaptive),
+        Setting::Zone(ZoneMode::Night),
+    ]
+    .into_iter()
+    .map(|setting| setting.ensure(config))
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1362,14 +1489,18 @@ fn get_forecast_for_hour(
     client: &Client,
     config: &Config,
     cache: &Arc<Mutex<Option<ForecastCache>>>,
-    target_hour: u32,
+    now: NaiveDateTime,
 ) -> Option<ForecastHour> {
     let mut guard = cache.lock().unwrap();
 
     // Check if cache is still valid
+    let target_hour = now.format("%Y-%m-%dT%H:00").to_string();
     let needs_refresh = match &*guard {
         None => true,
-        Some(fc) => fc.fetched_at.elapsed().as_secs() > config.model.forecast_cache_secs,
+        Some(fc) => {
+            fc.fetched_at.elapsed() >= Duration::from_secs(config.model.forecast_cache_secs)
+                || !fc.hours.iter().any(|h| h.time == target_hour)
+        }
     };
 
     if needs_refresh {
@@ -1383,14 +1514,17 @@ fn get_forecast_for_hour(
             }
             Err(e) => {
                 warn!("forecast fetch failed: {e}");
-                // Keep stale cache if available
+                // Fall back to live outside temperature if the cache expired.
             }
         }
     }
 
     guard
         .as_ref()
-        .and_then(|fc| fc.hours.iter().find(|h| h.hour == target_hour).cloned())
+        .filter(|fc| {
+            fc.fetched_at.elapsed() < Duration::from_secs(config.model.forecast_cache_secs)
+        })
+        .and_then(|fc| fc.hours.iter().find(|h| h.time == target_hour).cloned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,7 +1581,10 @@ fn calculate_required_curve_for_target(
 
     // Step 2: MWT → flow temp
     let delta_t = live_delta_t.unwrap_or(model.default_delta_t_c);
-    let required_flow = required_mwt.map(|mwt| mwt + delta_t / 2.0);
+    let required_flow = required_mwt
+        .map(|mwt| mwt + delta_t / 2.0)
+        .filter(|flow| flow.is_finite())
+        .map(|flow| flow.clamp(19.0, 45.0));
 
     // Step 3: flow → curve (initial guess via formula; inner loop will converge)
     let mut warm_end_curve_fallback = false;
@@ -1505,21 +1642,6 @@ fn calculate_required_curve_for_target(
     }
 }
 
-fn calculate_required_curve(
-    config: &Config,
-    outside_temp: f64,
-    live_delta_t: Option<f64>,
-    forecast: Option<&ForecastHour>,
-) -> ModelCalculation {
-    calculate_required_curve_for_target(
-        config,
-        config.model.target_leather_c,
-        outside_temp,
-        live_delta_t,
-        forecast,
-    )
-}
-
 /// Overnight target is the bottom of the comfort band.
 /// Coast is free; once leather reaches this floor the thermal solver
 /// holds it there at minimum flow → minimum electrical input.
@@ -1532,39 +1654,13 @@ const DHW_ECO_ELEC_KWH: f64 = 1.9;
 
 #[derive(Debug, Clone)]
 struct BatteryHeadroom {
+    #[cfg(test)]
     discretionary_headroom_kwh: f64,
+    #[cfg(test)]
     dhw_event_kwh: f64,
     adequate_to_next_cosy: bool,
 }
 
-#[derive(Debug, Clone)]
-struct DhwScheduleDecision {
-    slot_key: String,
-    launch_now: bool,
-    battery_adequate_to_next_cosy: Option<bool>,
-    reason: String,
-}
-
-/// Overnight target: comfort-band floor (flat, not a ramp).
-///
-/// Physics rationale (Pontryagin / lumped-capacitance):
-///   Total electrical cost = ∫ Q_hp / COP(T_flow) dt.
-///   Heat-pump COP degrades with flow temperature.  Higher Q_hp
-///   requires higher flow → worse COP.  A linear ramp back-loads the
-///   hardest temperature rise into the final hours, demanding high
-///   flow just when the room's exponential approach (τ ≈ 50 h) is
-///   slowest — and the code can never catch up.
-///
-///   Minimum-electrical strategy:
-///     1. Coast for free while leather > comfort floor  (Q = 0)
-///     2. Hold the comfort floor at equilibrium flow    (lowest flow,
-///        best COP, indefinitely sustainable)
-///     3. At waking_start, step to midband target —
-///        the daytime solver handles the 0.5°C lift.
-///
-///   Simulation (τ = 50 h, UA = 190 W/K, outside 9.5°C):
-///     Linear ramp → 20.5:    2.82 kWh electrical
-///     Coast → hold 20.0:     1.86 kWh electrical  (−34%)
 fn overnight_target_leather(model: &ModelConfig, now: NaiveTime) -> f64 {
     let waking_start = parse_time(&model.waking_start)
         .unwrap_or_else(|| NaiveTime::from_hms_opt(7, 0, 0).unwrap());
@@ -1625,583 +1721,377 @@ fn assess_battery_headroom(
     let adequate_to_next_cosy = discretionary_headroom_kwh >= dhw_event_kwh;
 
     Some(BatteryHeadroom {
+        #[cfg(test)]
         discretionary_headroom_kwh,
+        #[cfg(test)]
         dhw_event_kwh,
         adequate_to_next_cosy,
     })
 }
 
-/// Map current time to a DHW scheduling slot.
-/// Cosy windows: 04-07, 13-16, 22-00 (Octopus Cosy tariff, UK local time).
-/// Non-Cosy overnight: 00-04. Verify: ~/git/energy-hub/scripts/octopus-tariff-windows.sh
-fn current_dhw_slot(config: &Config, now: NaiveTime) -> Option<&'static str> {
-    let windows = sorted_cosy_windows(config);
-    let morning = windows.first()?;
-    let afternoon = windows.get(1)?;
-    let evening = windows.get(2)?;
-    let morning_start = parse_time(&morning.start)?;
-
-    if within_window(now, evening) {
-        Some("evening_bank")
-    } else if now < morning_start {
-        Some("overnight_battery")
-    } else if within_window(now, morning) {
-        Some("cosy_morning")
-    } else if within_window(now, afternoon) {
-        Some("afternoon_fallback")
-    } else {
-        None
-    }
-}
-
-fn expected_dhw_draw_l_for_slot(slot: &str) -> Option<f64> {
-    match slot {
-        "evening_bank" | "overnight_battery" => Some(62.0),
-        "cosy_morning" => Some(89.0),
-        "afternoon_fallback" => Some(72.0),
-        _ => None,
-    }
-}
-
-fn plan_dhw_schedule(
-    config: &Config,
-    now: DateTime<Local>,
-    outside_c: Option<f64>,
-    dhw_t1: Option<f64>,
-    hwc_storage_c: Option<f64>,
-    remaining_litres: Option<f64>,
-    recommended_full_litres: Option<f64>,
-    hwc_mode: Option<&str>,
-    battery: Option<&BatteryHeadroom>,
-) -> Option<DhwScheduleDecision> {
-    let slot = current_dhw_slot(config, now.time())?;
-    let waking = parse_time(&config.model.waking_start)
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(7, 0, 0).unwrap());
-    let predicted_t1 = dhw_t1.map(|t1| predict_t1_at_time(t1, now.time(), waking));
-    let trigger = config.dhw.charge_trigger_c;
-    let t1_needs_charge = predicted_t1.map(|t1| t1 < trigger);
-    let storage_needs_charge = hwc_storage_c.map(|t| t < trigger - 2.0);
-    let slot_draw_budget_l = expected_dhw_draw_l_for_slot(slot);
-    let practical_remaining_litres = match (
-        valid_remaining_litres(remaining_litres),
-        recommended_full_litres,
-    ) {
-        (Some(remaining), Some(recommended)) => Some(remaining.min(recommended.max(0.0))),
-        (Some(remaining), None) => Some(remaining),
-        _ => None,
-    };
-    let volume_needs_charge = match (practical_remaining_litres, slot_draw_budget_l) {
-        (Some(remaining), Some(budget)) => Some(remaining < budget),
-        _ => None,
-    };
-    let needs_charge = [t1_needs_charge, storage_needs_charge, volume_needs_charge]
-        .into_iter()
-        .flatten()
-        .any(|needs| needs);
-    if !needs_charge {
-        return None;
-    }
-
-    let outside = outside_c.unwrap_or(6.0);
-    let deficit = predicted_t1
-        .map(|t1| (trigger - t1).max(0.0))
-        .unwrap_or(0.0);
-    let eco_mode = hwc_mode
-        .map(|mode| mode.to_lowercase().contains("eco"))
-        .unwrap_or(false);
-    let battery_ok = battery.map(|b| b.adequate_to_next_cosy);
-    let launch_now = match slot {
-        "evening_bank" => true,
-        "overnight_battery" => {
-            outside < 2.0 || deficit >= 1.5 || eco_mode || battery_ok == Some(true)
-        }
-        "cosy_morning" => true,
-        "afternoon_fallback" => true,
-        _ => false,
-    };
-
-    let battery_summary = match battery {
-        Some(b) => format!(
-            "headroom_signal={:.2}kWh dhw={:.2}kWh adequate={}",
-            b.discretionary_headroom_kwh, b.dhw_event_kwh, b.adequate_to_next_cosy,
-        ),
-        None => "headroom_signal=unavailable".to_string(),
-    };
-
-    let remaining_summary = match (
-        practical_remaining_litres,
-        slot_draw_budget_l,
-        recommended_full_litres,
-    ) {
-        (Some(remaining), Some(budget), Some(recommended)) => format!(
-            "remaining={:.0}L recommended_full={:.0}L slot_budget={:.0}L volume_needs_charge={}",
-            remaining,
-            recommended,
-            budget,
-            remaining < budget,
-        ),
-        (Some(remaining), Some(budget), None) => format!(
-            "remaining={:.0}L slot_budget={:.0}L volume_needs_charge={}",
-            remaining,
-            budget,
-            remaining < budget,
-        ),
-        (Some(remaining), None, _) => format!("remaining={:.0}L", remaining),
-        _ => "remaining=unavailable".to_string(),
-    };
-
-    let reason = format!(
-        "slot={} predicted_T1@{}={} trigger={:.1}°C outside={:.1}°C hwc_mode={} {} {}{}",
-        slot,
-        waking.format("%H:%M"),
-        predicted_t1
-            .map(|v| format!("{:.1}°C", v))
-            .unwrap_or_else(|| "unknown".to_string()),
-        trigger,
-        outside,
-        hwc_mode.unwrap_or("unknown"),
-        remaining_summary,
-        battery_summary,
-        if launch_now {
-            " → launch now"
-        } else {
-            " → wait for next Cosy slot"
-        }
-    );
-
-    Some(DhwScheduleDecision {
-        slot_key: format!("{}:{}", now.format("%Y-%m-%d"), slot),
-        launch_now,
-        battery_adequate_to_next_cosy: battery_ok,
-        reason,
-    })
-}
-
-// ---------------------------------------------------------------------------
-/// Cylinder-top T1 standby decay used for morning DHW skip logic.
-/// Measured from 47 standby segments (no draws, no charging, ≥2h each,
-/// 10-min resolution with Multical flow filtering) over 18 days:
-///   mean 0.212, median 0.218, P75 0.234, P90 0.242 °C/h.
-/// Use P75 for a slightly pessimistic estimate (better to charge
-/// unnecessarily than run cold).
-const DHW_T1_DECAY_C_PER_H: f64 = 0.23;
-
 // ---------------------------------------------------------------------------
 // Outer loop: model-predictive control (every control_every_seconds = 900s)
 // ---------------------------------------------------------------------------
 
-fn run_outer_cycle(
+struct HeatingSample {
+    status: Option<String>,
+    outside: Option<f64>,
+    flow_desired: Option<f64>,
+    flow_actual: Option<f64>,
+    return_actual: Option<f64>,
+    curve: Option<f64>,
+    started: Instant,
+}
+
+impl HeatingSample {
+    fn read(config: &Config) -> Self {
+        let started = Instant::now();
+        let outside = outside_temperature(config);
+        let flow_desired = parse_f64(ebusd_read(config, "700", "Hc1ActualFlowTempDesired"))
+            .filter(|v| (0.0..=80.0).contains(v));
+        let flow_actual = parse_f64(ebusd_read(config, "hmu", "RunDataFlowTemp"))
+            .filter(|v| (0.0..=80.0).contains(v));
+        let return_actual = parse_f64(ebusd_read(config, "hmu", "RunDataReturnTemp"))
+            .filter(|v| (0.0..=80.0).contains(v));
+        let curve =
+            parse_f64(ebusd_read(config, "700", "Hc1HeatCurve")).filter(|v| valid_curve(*v));
+        // Read this last so a change into DHW/defrost is less likely to race a write.
+        let status = ebusd_read(config, "hmu", "RunDataStatuscode").ok();
+        Self {
+            status,
+            outside,
+            flow_desired,
+            flow_actual,
+            return_actual,
+            curve,
+            started,
+        }
+    }
+}
+
+fn outer_heating(
     config: &Config,
-    runtime: &Arc<Mutex<RuntimeState>>,
+    state: &mut RuntimeState,
+    sample: &HeatingSample,
+    leather: Option<RoomSample>,
+    forecast: Option<&ForecastHour>,
+    now: DateTime<Local>,
+    entry: &mut DecisionLog,
+) -> Result<()> {
+    let acquired_at = Instant::now();
+    state.clear_target();
+    let status = sample.status.as_deref();
+    ensure!(
+        sample.started.elapsed() < SAMPLE_MAX_AGE,
+        "stale eBUS sample"
+    );
+    if status.is_some_and(|s| {
+        s.to_ascii_lowercase().contains("warm_water") || s.to_ascii_lowercase().contains("defrost")
+    }) {
+        entry.action = "hold_busy".into();
+        entry.reason = "DHW or defrost; heating control held".into();
+        return Ok(());
+    }
+    let outside = sample
+        .outside
+        .context("missing or invalid outdoor temperature")?;
+    let current_curve = sample.curve.context("missing or invalid heating curve")?;
+    let flow_desired = sample
+        .flow_desired
+        .filter(|v| (0.0..=45.0).contains(v))
+        .context("missing or invalid VRC 700 flow demand")?;
+    let leather = leather.context("missing Leather sample")?;
+    let room_ttl = leather
+        .remaining(Utc::now())
+        .context("invalid or stale Leather sample")?;
+    ensure!(
+        heating_status(status),
+        "missing or unrecognized heat pump status {status:?}"
+    );
+    ensure!(outside <= 17.0, "above the 17°C adaptive heating limit");
+    let sample_deadline = (acquired_at + room_ttl).min(sample.started + SAMPLE_MAX_AGE);
+
+    let live_dt = match (status, sample.flow_actual, sample.return_actual) {
+        (Some("Heating_Compressor_active"), Some(f), Some(r))
+            if (1.0..=12.0).contains(&(f - r)) =>
+        {
+            Some(f - r)
+        }
+        _ => None, // optional refinement; model uses its configured ΔT otherwise
+    };
+    let now_time = now.time();
+    let waking = is_waking_hours(&config.model, now_time);
+    let mut target = None;
+    let mut model = None;
+    let (action, reason, curve) = match state.mode {
+        Mode::Occupied => {
+            let target_leather = if waking {
+                config.model.target_leather_c
+            } else {
+                overnight_target_leather(&config.model, now_time)
+            };
+            if should_coast_overnight(
+                &config.model,
+                now_time,
+                leather.temperature,
+                outside,
+                target_leather,
+            ) {
+                if !state.heating_off {
+                    entry.write_results.push(
+                        Setting::Zone(ZoneMode::Off)
+                            .ensure_before(config, Some(sample_deadline))?,
+                    );
+                    state.heating_off = true;
+                }
+                entry.action = "overnight_coast".into();
+                entry.reason = format!(
+                    "trajectory target {target_leather:.1}°C, Leather {:.1}°C, outside {outside:.1}°C",
+                    leather.temperature
+                );
+                return Ok(());
+            }
+
+            let calc = calculate_required_curve_for_target(
+                config,
+                target_leather,
+                outside,
+                live_dt,
+                forecast,
+            );
+            let flow = calc
+                .required_flow
+                .context("model supplied no safe target flow")?;
+            let curve = calc
+                .required_curve
+                .filter(|v| valid_curve(*v))
+                .context("model supplied no safe curve")?;
+            if !calc.suppress_inner_flow_chase {
+                target = Some(flow);
+            }
+            let adjust = (curve - current_curve).abs() > config.model.curve_deadband
+                && !should_defer_outer_curve_reset(
+                    current_curve,
+                    curve,
+                    flow,
+                    Some(flow_desired),
+                    config.model.inner_loop_deadband_c,
+                );
+            let reason = calc.reason.clone();
+            model = Some(calc);
+            let action = if !adjust {
+                "hold"
+            } else if waking {
+                "daytime_model"
+            } else {
+                "overnight_model"
+            };
+            (action, reason, adjust.then_some(curve))
+        }
+        Mode::ShortAbsence => (
+            "short_absence_setback",
+            "short absence cost bias".into(),
+            Some(round2((current_curve - 0.10).max(CURVE_FLOOR))),
+        ),
+        Mode::AwayUntil => {
+            let hours = (state.away_until.context("missing away return")? - Utc::now())
+                .num_seconds() as f64
+                / 3600.0;
+            ensure!(hours > 0.0, "away return elapsed");
+            let (curve, reason) = if hours > 20.0 {
+                (0.30, "deep away setback".into())
+            } else if hours > 6.0 {
+                (0.45, "away warm-up stage 1".into())
+            } else {
+                let calc = calculate_required_curve_for_target(
+                    config,
+                    config.model.target_leather_c,
+                    outside,
+                    live_dt,
+                    forecast,
+                );
+                let flow = calc
+                    .required_flow
+                    .context("model supplied no safe away target flow")?;
+                if !calc.suppress_inner_flow_chase {
+                    target = Some(flow);
+                }
+                let curve = calc
+                    .required_curve
+                    .context("model supplied no safe away curve")?;
+                let reason = calc.reason.clone();
+                model = Some(calc);
+                (curve, reason)
+            };
+            (
+                "away_control",
+                format!("{reason} ({hours:.1}h to return)"),
+                Some(curve),
+            )
+        }
+        _ => unreachable!("passive outer heating call"),
+    };
+
+    let deadline = acquired_at + room_ttl.min(Duration::from_secs(config.control_every_seconds));
+    ensure!(
+        Instant::now() < deadline && sample.started.elapsed() < SAMPLE_MAX_AGE,
+        "outer inputs expired before write"
+    );
+    if state.heating_off {
+        entry
+            .write_results
+            .push(Setting::Zone(ZoneMode::Night).ensure_before(config, Some(sample_deadline))?);
+        state.heating_off = false;
+    }
+    if let Some(curve) = curve {
+        ensure!(
+            Instant::now() < deadline && sample.started.elapsed() < SAMPLE_MAX_AGE,
+            "outer inputs expired before curve write"
+        );
+        entry
+            .write_results
+            .push(Setting::Curve(curve).ensure_before(config, Some(sample_deadline))?);
+        entry.curve_after = Some(curve);
+        if curve > CURVE_WARN_THRESHOLD {
+            warn!("outer: curve {curve:.2} exceeds warning threshold {CURVE_WARN_THRESHOLD:.2}");
+        }
+    }
+    if let Some(calc) = model {
+        entry.forecast_outside_c = calc.forecast_outside_c;
+        entry.forecast_solar_w_m2 = calc.forecast_solar_w_m2;
+        entry.model_required_mwt = calc.required_mwt;
+        entry.model_required_flow = calc.required_flow;
+        entry.model_required_curve = calc.required_curve;
+    }
+    state.target_flow_c = target;
+    state.target_deadline = target.map(|_| deadline);
+    state.last_calc_outside_c = entry.forecast_outside_c;
+    entry.target_flow_c = state.inner_target(Instant::now());
+    entry.action = action.into();
+    entry.reason = reason;
+    Ok(())
+}
+
+fn run_outer_cycle(
+    service: &ServiceState,
     client: &Client,
     forecast_cache: &Arc<Mutex<Option<ForecastCache>>>,
 ) -> Result<()> {
-    let mut state = runtime.lock().unwrap().clone();
-    let now_local = Local::now();
-    let now_time = now_local.time();
-    let current_hour = now_local.hour();
-
-    // Read all eBUS inputs (full sensor sweep)
-    let status = ebusd_read(config, "hmu", "RunDataStatuscode").ok();
-    let outside_temp = parse_f64(ebusd_read(config, "700", "DisplayedOutsideTemp"));
-    let flow_desired = parse_f64(ebusd_read(config, "700", "Hc1ActualFlowTempDesired"));
-    let flow_actual = parse_f64(ebusd_read(config, "hmu", "RunDataFlowTemp"));
-    let return_actual = parse_f64(ebusd_read(config, "hmu", "RunDataReturnTemp"));
-    let compressor_util = parse_f64(ebusd_read(config, "hmu", "CurrentCompressorUtil"));
-    let elec_consumption = parse_f64(ebusd_read(config, "hmu", "RunDataElectricPowerConsumption"));
-    let yield_power = parse_f64(ebusd_read(config, "hmu", "CurrentYieldPower"));
-    let curve_before = parse_f64(ebusd_read(config, "700", "Hc1HeatCurve"));
-    let leather_temp = query_latest_room_temp(client, config, &config.topics.leather_temp)
-        .ok()
-        .flatten();
-    let aldora_temp = query_latest_room_temp(client, config, &config.topics.aldora_temp)
-        .ok()
-        .flatten();
-    let hwc_storage_temp = parse_f64(ebusd_read(config, "700", "HwcStorageTemp"));
-    let hwc_mode = ebusd_read(config, "hmu", "HwcMode").ok();
-    let dhw_t1 = query_latest_dhw_t1(client, config).ok().flatten();
-    let remaining_litres =
-        query_latest_measurement_value(client, config, "dhw", "remaining_litres", "-6h")
-            .ok()
-            .flatten();
-    let recommended_full_litres = query_latest_measurement_value(
-        client,
-        config,
-        "dhw_capacity",
-        "recommended_full_litres",
-        "-14d",
-    )
-    .ok()
-    .flatten();
-    let battery_soc_pct = query_latest_topic_value(
-        client,
-        config,
-        &config.topics.tesla_soc_pct,
-        "value",
-        "-30m",
-    )
-    .ok()
-    .flatten();
-    let battery_power_w = query_latest_topic_value(
-        client,
-        config,
-        &config.topics.tesla_battery_w,
-        "value",
-        "-30m",
-    )
-    .ok()
-    .flatten();
-    let battery_home_w =
-        query_latest_topic_value(client, config, &config.topics.tesla_home_w, "value", "-30m")
-            .ok()
-            .flatten();
-    let battery_headroom_to_next_cosy_kwh = query_latest_topic_value(
-        client,
-        config,
-        &config.topics.tesla_headroom_to_next_cosy_kwh,
-        "value",
-        "-30m",
-    )
-    .ok()
-    .flatten();
-    let battery_adequacy =
-        assess_battery_headroom(battery_headroom_to_next_cosy_kwh, hwc_mode.as_deref());
-
-    let tariff_period = classify_tariff_period(&config, now_time);
-
-    let mut action = "hold".to_string();
-    let mut reason = "no rule fired".to_string();
-    let mut writes = Vec::new();
-    let mut curve_after = curve_before;
-
-    // Model calculation fields for logging
-    let mut model_forecast_outside = None;
-    let mut model_forecast_solar = None;
-    let mut model_required_mwt = None;
-    let mut model_required_flow = None;
-    let mut model_required_curve = None;
-
-    let is_defrost = status
-        .as_deref()
-        .unwrap_or_default()
-        .to_lowercase()
-        .contains("defrost");
-    let is_dhw = status
-        .as_deref()
-        .unwrap_or_default()
-        .to_lowercase()
-        .contains("warm_water");
-    let missing_core = leather_temp.is_none() || outside_temp.is_none() || curve_before.is_none();
-
-    // --- DHW service ---
-    if state.mode != Mode::Disabled && state.mode != Mode::MonitorOnly {
-        if let Some(timer_write) = sync_morning_dhw_timer(config, &mut state, now_local, dhw_t1)? {
-            writes.push(timer_write);
+    let config = &service.config;
+    let mut entry = {
+        let mut state = service.runtime.lock().unwrap();
+        if service.stopping.load(Ordering::Acquire) {
+            return Ok(());
         }
-
-        if !is_dhw {
-            if let Some(dhw_plan) = plan_dhw_schedule(
-                config,
-                now_local,
-                outside_temp,
-                dhw_t1,
-                hwc_storage_temp,
-                remaining_litres,
-                recommended_full_litres,
-                hwc_mode.as_deref(),
-                battery_adequacy.as_ref(),
-            ) {
-                if dhw_plan.launch_now
-                    && state.last_dhw_scheduler_slot.as_deref() != Some(dhw_plan.slot_key.as_str())
-                {
-                    let res = ebusd_write(config, "700", "HwcSFMode", "load")?;
-                    action = "dhw_schedule_launch".to_string();
-                    reason = dhw_plan.reason.clone();
-                    writes.push(format!("HwcSFMode=load -> {}", res));
-                    state.last_dhw_scheduler_slot = Some(dhw_plan.slot_key);
-                } else if action == "hold" {
-                    reason = dhw_plan.reason;
-                }
-            }
+        if !state.mode.is_active() && state.recovery_required() {
+            let mode = state.mode;
+            handback(config, &mut state, mode, "retrying unverified handback")?;
         }
-    }
-
-    // --- Heating control (outer loop: set target_flow_c + initial curve guess) ---
-    if action == "hold"
-        && state.mode != Mode::Disabled
-        && state.mode != Mode::MonitorOnly
-        && !is_defrost
-        && !missing_core
-    {
-        let outside = outside_temp.unwrap();
-        let current_curve = curve_before.unwrap_or(config.baseline.hc1_heat_curve);
-
-        // Phase 1b: ΔT stabilisation — only use live ΔT when compressor is actively
-        // heating. When compressor cycles off, flow≈return and live ΔT collapses,
-        // causing target_flow to oscillate. Use default_delta_t_c instead.
-        let compressor_heating = status
-            .as_deref()
-            .map(|s| {
-                s.to_lowercase().contains("heating") && s.to_lowercase().contains("compressor")
-            })
-            .unwrap_or(false);
-        let live_dt = if compressor_heating {
-            match (flow_actual, return_actual) {
-                (Some(f), Some(r)) if f > r && (f - r) > 1.0 => Some(f - r),
-                _ => None,
-            }
+        let forecast = if state.mode.is_active() {
+            get_forecast_for_hour(client, config, forecast_cache, Local::now().naive_local())
         } else {
-            None // will fall back to default_delta_t_c in calculate_required_curve
+            None
         };
-
-        match state.mode {
-            Mode::Occupied => {
-                let forecast = get_forecast_for_hour(client, config, forecast_cache, current_hour);
-                let leather = leather_temp.unwrap_or(config.model.target_leather_c);
-                let waking = is_waking_hours(&config.model, now_time);
-                let target_leather = if waking {
-                    config.model.target_leather_c
-                } else {
-                    overnight_target_leather(&config.model, now_time)
-                };
-
-                // Always run the model so forecast/target fields are populated
-                // in the log even during DHW — prevents "blind" ticks.
-                let calc = calculate_required_curve_for_target(
+        let leather = control_room_sample(config);
+        let sample = HeatingSample::read(config);
+        let now = Local::now();
+        let forecast =
+            forecast.filter(|hour| hour.time == now.format("%Y-%m-%dT%H:00").to_string());
+        let mut entry = DecisionLog {
+            ts: Utc::now(),
+            mode: state.mode,
+            tariff_period: classify_tariff_period(config, now.time()),
+            leather_temp_c: leather.as_ref().ok().map(|r| r.temperature),
+            aldora_temp_c: None,
+            outside_temp_c: sample.outside,
+            hwc_storage_temp_c: None,
+            dhw_t1_c: None,
+            hwc_mode: None,
+            battery_soc_pct: None,
+            battery_power_w: None,
+            battery_home_w: None,
+            battery_headroom_to_next_cosy_kwh: None,
+            battery_adequate_to_next_cosy: None,
+            run_status: sample.status.clone(),
+            compressor_util: None,
+            elec_consumption_w: None,
+            yield_power_kw: None,
+            flow_desired_c: sample.flow_desired,
+            flow_actual_c: sample.flow_actual,
+            return_actual_c: sample.return_actual,
+            curve_before: sample.curve,
+            curve_after: sample.curve,
+            target_flow_c: None,
+            forecast_outside_c: None,
+            forecast_solar_w_m2: None,
+            model_required_mwt: None,
+            model_required_flow: None,
+            model_required_curve: None,
+            action: "hold".into(),
+            reason: "passive mode".into(),
+            write_results: vec![],
+        };
+        if state.mode.is_active() && !service.stopping.load(Ordering::Acquire) {
+            // Startup/activation verified our ownership. Re-check the mode before
+            // a periodic decision so manual intervention doesn't get ignored.
+            let zone = if state.heating_off {
+                ZoneMode::Off
+            } else {
+                ZoneMode::Night
+            };
+            let result = Setting::Zone(zone).verify(config).and_then(|()| {
+                outer_heating(
                     config,
-                    target_leather,
-                    outside,
-                    live_dt,
+                    &mut state,
+                    &sample,
+                    leather.as_ref().ok().copied(),
                     forecast.as_ref(),
-                );
-                model_forecast_outside = calc.forecast_outside_c;
-                model_forecast_solar = calc.forecast_solar_w_m2;
-                model_required_mwt = calc.required_mwt;
-                model_required_flow = calc.required_flow;
-                model_required_curve = calc.required_curve;
-
-                if is_dhw {
-                    // DHW active — don't write heating registers, but keep
-                    // target_flow populated so the inner loop can resume
-                    // immediately when DHW finishes.
-                    if let Some(target_flow) = calc.required_flow {
-                        state.target_flow_c = if calc.suppress_inner_flow_chase {
-                            None
-                        } else {
-                            Some(target_flow)
-                        };
-                    }
-                    action = "dhw_active".to_string();
-                    reason = format!(
-                        "DHW active, model ready: trajectory target {:.1}°C target_flow={}: {}",
-                        target_leather,
-                        calc.required_flow
-                            .map(|v| format!("{:.1}°C", v))
-                            .unwrap_or("N/A".into()),
-                        calc.reason
-                    );
-                } else if should_coast_overnight(
-                    &config.model,
-                    now_time,
-                    leather,
-                    outside,
-                    target_leather,
-                ) {
-                    state.target_flow_c = None;
-                    if !state.heating_off {
-                        let res = ebusd_write(config, "700", "Z1OpMode", "off")?;
-                        writes.push(format!("Z1OpMode=off -> {}", res));
-                        state.heating_off = true;
-                    }
-                    action = "overnight_coast".to_string();
-                    reason = format!(
-                        "trajectory target {:.1}°C, leather {:.1}°C, outside {:.1}°C => coast",
-                        target_leather, leather, outside
-                    );
-                } else {
-                    if state.heating_off {
-                        let res = ebusd_write(config, "700", "Z1OpMode", "night")?;
-                        writes.push(format!("Z1OpMode=night (restore from coast) -> {}", res));
-                        state.heating_off = false;
-                    }
-
-                    if let Some(target_flow) = calc.required_flow {
-                        state.target_flow_c = if calc.suppress_inner_flow_chase {
-                            None
-                        } else {
-                            Some(target_flow)
-                        };
-
-                        if let Some(target_curve) = calc.required_curve {
-                            let change = (target_curve - current_curve).abs();
-                            let defer_reset = should_defer_outer_curve_reset(
-                                current_curve,
-                                target_curve,
-                                target_flow,
-                                flow_desired,
-                                config.model.inner_loop_deadband_c,
-                            );
-                            if change > config.model.curve_deadband && !defer_reset {
-                                let res = ebusd_write(
-                                    config,
-                                    "700",
-                                    "Hc1HeatCurve",
-                                    &format!("{:.2}", target_curve),
-                                )?;
-                                writes.push(format!("Hc1HeatCurve={:.2} -> {}", target_curve, res));
-                                curve_after = Some(target_curve);
-                                action = if waking {
-                                    "daytime_model".to_string()
-                                } else {
-                                    "overnight_model".to_string()
-                                };
-                                reason = format!(
-                                    "trajectory target {:.1}°C target_flow={:.1}°C: {}",
-                                    target_leather, target_flow, calc.reason
-                                );
-
-                                if target_curve > CURVE_WARN_THRESHOLD {
-                                    warn!(
-                                        "curve {:.2} exceeds warning threshold {:.2}",
-                                        target_curve, CURVE_WARN_THRESHOLD
-                                    );
-                                }
-                            } else {
-                                action = "hold".to_string();
-                                reason = if defer_reset {
-                                    format!(
-                                        "trajectory target {:.1}°C target_flow={:.1}°C, deferring curve reset from {:.2} to {:.2} while VRC still wants {:.1}°C (< target): {}",
-                                        target_leather,
-                                        target_flow,
-                                        current_curve,
-                                        target_curve,
-                                        flow_desired.unwrap_or_default(),
-                                        calc.reason
-                                    )
-                                } else {
-                                    format!(
-                                        "trajectory target {:.1}°C target_flow={:.1}°C, model curve {:.2} within deadband of current {:.2}: {}",
-                                        target_leather,
-                                        target_flow,
-                                        target_curve,
-                                        current_curve,
-                                        calc.reason
-                                    )
-                                };
-                            }
-                        }
-                    } else {
-                        action = "hold".to_string();
-                        reason = format!(
-                            "model returned no target for trajectory {:.1}°C: {}",
-                            target_leather, calc.reason
-                        );
-                    }
+                    now,
+                    &mut entry,
+                )
+            });
+            if let Err(error) = result {
+                let reason = format!("outer control suspended: {error:#}");
+                error!("{reason}; Leather query: {:?}", leather.as_ref().err());
+                entry.action = "safety_handback".into();
+                entry.reason = reason.clone();
+                entry.target_flow_c = None;
+                match handback(config, &mut state, Mode::Disabled, &reason) {
+                    Ok(results) => entry.write_results.extend(results),
+                    Err(error) => entry.reason.push_str(&format!("; {error:#}")),
                 }
             }
-            Mode::ShortAbsence => {
-                state.target_flow_c = None;
-                let desired_curve = round2((current_curve - 0.10).max(CURVE_FLOOR));
-                action = "short_absence_setback".to_string();
-                reason = "short absence cost bias".to_string();
-                if (desired_curve - current_curve).abs() > f64::EPSILON {
-                    let res = ebusd_write(
-                        config,
-                        "700",
-                        "Hc1HeatCurve",
-                        &format!("{:.2}", desired_curve),
-                    )?;
-                    writes.push(format!("Hc1HeatCurve={:.2} -> {}", desired_curve, res));
-                    curve_after = Some(desired_curve);
-                }
-            }
-            Mode::AwayUntil => {
-                let hours_to_return = state
-                    .away_until
-                    .map(|t| (t - Utc::now()).num_minutes() as f64 / 60.0)
-                    .unwrap_or(999.0);
-                let (desired_curve, desc) = if hours_to_return > 20.0 {
-                    state.target_flow_c = None;
-                    (0.30, "deep away setback")
-                } else if hours_to_return > 6.0 {
-                    state.target_flow_c = None;
-                    (0.45, "away warm-up stage 1")
-                } else {
-                    // Use model for the final approach
-                    let forecast =
-                        get_forecast_for_hour(client, config, forecast_cache, current_hour);
-                    let calc =
-                        calculate_required_curve(config, outside, live_dt, forecast.as_ref());
-                    let curve = calc
-                        .required_curve
-                        .unwrap_or(config.baseline.hc1_heat_curve);
-                    state.target_flow_c = calc.required_flow;
-                    (curve, "away warm-up model")
-                };
-                action = "away_control".to_string();
-                reason = format!("{} ({:.1}h to return)", desc, hours_to_return);
-                if (desired_curve - current_curve).abs() > f64::EPSILON {
-                    let res = ebusd_write(
-                        config,
-                        "700",
-                        "Hc1HeatCurve",
-                        &format!("{:.2}", desired_curve),
-                    )?;
-                    writes.push(format!("Hc1HeatCurve={:.2} -> {}", desired_curve, res));
-                    curve_after = Some(desired_curve);
-                }
-            }
-            Mode::Disabled | Mode::MonitorOnly => {}
         }
-    }
-
-    // Save updated state
-    {
-        let mut guard = runtime.lock().unwrap();
-        guard.target_flow_c = state.target_flow_c;
-        guard.last_calc_outside_c = model_forecast_outside;
-        guard.heating_off = state.heating_off;
-        guard.last_dhw_timer_weekday = state.last_dhw_timer_weekday.clone();
-        guard.last_dhw_timer_morning_enabled = state.last_dhw_timer_morning_enabled;
-        guard.last_dhw_scheduler_slot = state.last_dhw_scheduler_slot.clone();
-        save_runtime_state(&config.state_file, &guard)?;
-    }
-
-    let entry = DecisionLog {
-        ts: Utc::now(),
-        mode: state.mode,
-        tariff_period,
-        leather_temp_c: leather_temp,
-        aldora_temp_c: aldora_temp,
-        outside_temp_c: outside_temp,
-        hwc_storage_temp_c: hwc_storage_temp,
-        dhw_t1_c: dhw_t1,
-        hwc_mode,
-        battery_soc_pct,
-        battery_power_w,
-        battery_home_w,
-        battery_headroom_to_next_cosy_kwh,
-        battery_adequate_to_next_cosy: battery_adequacy.as_ref().map(|b| b.adequate_to_next_cosy),
-        run_status: status,
-        compressor_util,
-        elec_consumption_w: elec_consumption,
-        yield_power_kw: yield_power,
-        flow_desired_c: flow_desired,
-        flow_actual_c: flow_actual,
-        return_actual_c: return_actual,
-        curve_before,
-        curve_after,
-        target_flow_c: state.target_flow_c,
-        forecast_outside_c: model_forecast_outside,
-        forecast_solar_w_m2: model_forecast_solar,
-        model_required_mwt,
-        model_required_flow,
-        model_required_curve,
-        action,
-        reason,
-        write_results: writes,
+        entry
     };
 
+    // Observational reads/logging don't hold the writer lock and cannot drive
+    // an actuator. In particular DHW and Aldora are observation only.
+    entry.aldora_temp_c = query_latest_room_temp(client, config, &config.topics.aldora_temp)
+        .ok()
+        .flatten();
+    entry.hwc_storage_temp_c = parse_f64(ebusd_read(config, "700", "HwcStorageTemp"));
+    entry.hwc_mode = ebusd_read(config, "hmu", "HwcMode").ok();
+    entry.dhw_t1_c = query_latest_dhw_t1(client, config).ok().flatten();
+    let tesla = |topic| {
+        query_latest_topic_value(client, config, topic, "value", "-30m")
+            .ok()
+            .flatten()
+            .filter(|v| v.is_finite())
+    };
+    entry.battery_soc_pct = tesla(&config.topics.tesla_soc_pct);
+    entry.battery_power_w = tesla(&config.topics.tesla_battery_w);
+    entry.battery_home_w = tesla(&config.topics.tesla_home_w);
+    entry.battery_headroom_to_next_cosy_kwh = tesla(&config.topics.tesla_headroom_to_next_cosy_kwh);
+    entry.battery_adequate_to_next_cosy = assess_battery_headroom(
+        entry.battery_headroom_to_next_cosy_kwh,
+        entry.hwc_mode.as_deref(),
+    )
+    .map(|b| b.adequate_to_next_cosy);
+    entry.compressor_util = parse_f64(ebusd_read(config, "hmu", "CurrentCompressorUtil"));
+    entry.elec_consumption_w =
+        parse_f64(ebusd_read(config, "hmu", "RunDataElectricPowerConsumption"));
+    entry.yield_power_kw = parse_f64(ebusd_read(config, "hmu", "CurrentYieldPower"));
     write_jsonl(&config.jsonl_log_file, &entry)?;
     if let Err(err) = write_decision_log(client, config, &entry) {
         warn!("failed to write TSDB decision log: {err}");
@@ -2210,63 +2100,44 @@ fn run_outer_cycle(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Inner loop: closed-loop curve adjustment (every sample_every_seconds = 60s)
-// ---------------------------------------------------------------------------
-
-fn run_inner_cycle(config: &Config, runtime: &Arc<Mutex<RuntimeState>>) -> Result<()> {
-    let state = runtime.lock().unwrap().clone();
-
-    // Only run if we have a target flow from the outer loop
-    let target_flow = match state.target_flow_c {
-        Some(tf) => tf,
-        None => return Ok(()), // overnight or no target yet
-    };
-
-    if state.mode == Mode::Disabled || state.mode == Mode::MonitorOnly {
+fn run_inner_cycle(service: &ServiceState) -> Result<()> {
+    let config = &service.config;
+    let mut state = service.runtime.lock().unwrap();
+    if service.stopping.load(Ordering::Acquire) {
         return Ok(());
     }
-
-    // Light eBUS reads — only what the inner loop needs
+    let Some(target_flow) = state.inner_target(Instant::now()) else {
+        state.clear_target();
+        return Ok(());
+    };
+    let started = Instant::now();
+    let flow = parse_f64(ebusd_read(config, "700", "Hc1ActualFlowTempDesired"));
+    let curve = parse_f64(ebusd_read(config, "700", "Hc1HeatCurve")).filter(|v| valid_curve(*v));
+    let outside = outside_temperature(config);
+    let zone = Setting::Zone(ZoneMode::Night).verify(config);
     let status = ebusd_read(config, "hmu", "RunDataStatuscode").ok();
-    let flow_desired = parse_f64(ebusd_read(config, "700", "Hc1ActualFlowTempDesired"));
-    let curve_before = parse_f64(ebusd_read(config, "700", "Hc1HeatCurve"));
-
-    let is_defrost = status
-        .as_deref()
-        .unwrap_or_default()
-        .to_lowercase()
-        .contains("defrost");
-    let is_dhw = status
-        .as_deref()
-        .unwrap_or_default()
-        .to_lowercase()
-        .contains("warm_water");
-
-    // Don't adjust during DHW or defrost
-    if is_dhw || is_defrost {
+    if zone.is_err()
+        || !heating_status(status.as_deref())
+        || !outside.is_some_and(|v| v <= 17.0)
+        || started.elapsed() >= SAMPLE_MAX_AGE
+        || state.inner_target(Instant::now()).is_none()
+        || state.away_until.is_some_and(|t| t <= Utc::now())
+        || service.stopping.load(Ordering::Acquire)
+    {
+        state.clear_target();
         return Ok(());
     }
-
-    let (fd, cb) = match (flow_desired, curve_before) {
-        (Some(fd), Some(cb)) => (fd, cb),
-        _ => return Ok(()), // missing readings, skip
+    let (Some(fd), Some(cb)) = (flow.filter(|v| (0.0..=45.0).contains(v)), curve) else {
+        state.clear_target();
+        return Ok(());
     };
-
-    // When the HP is in standby, Hc1ActualFlowTempDesired reads 0.0.
-    // Without this guard the inner loop sees error = target - 0 ≈ 29°C
-    // and ramps the curve to 3+ before the next outer tick resets it.
+    // Standby/low load means no active demand; don't chase 0°C.
     if fd < 1.0 {
         return Ok(());
     }
-
-    // Proportional feedback: error = target - actual
     let error = target_flow - fd;
     let model = &config.model;
-
-    // Phase 1b: floor guard — near the curve floor, reduce gain and widen deadband
-    // to prevent hunting where each 0.01 curve ≈ 0.20°C flow change
-    let (effective_gain, effective_deadband) = if cb < 0.25 {
+    let (gain, deadband) = if cb < 0.25 {
         (
             model.inner_loop_gain * 0.5,
             model.inner_loop_deadband_c * 2.0,
@@ -2274,116 +2145,59 @@ fn run_inner_cycle(config: &Config, runtime: &Arc<Mutex<RuntimeState>>) -> Resul
     } else {
         (model.inner_loop_gain, model.inner_loop_deadband_c)
     };
-
-    if error.abs() <= effective_deadband {
-        return Ok(()); // within deadband, no adjustment needed
+    if error.abs() <= deadband {
+        return Ok(());
     }
-
-    // Compute adjustment: gain × error, clamped to max step
-    let raw_adjustment = effective_gain * error;
-    let adjustment = raw_adjustment.clamp(-model.inner_loop_max_step, model.inner_loop_max_step);
+    let adjustment = (gain * error).clamp(-model.inner_loop_max_step, model.inner_loop_max_step);
     let new_curve = round2(clamp_curve(cb + adjustment));
-
-    // Don't write if curve hasn't actually changed (rounding)
     if (new_curve - cb).abs() < 0.005 {
         return Ok(());
     }
-
-    let res = ebusd_write(config, "700", "Hc1HeatCurve", &format!("{:.2}", new_curve))?;
-
-    if new_curve > CURVE_WARN_THRESHOLD {
-        warn!(
-            "inner loop: curve {:.2} exceeds warning threshold {:.2}",
-            new_curve, CURVE_WARN_THRESHOLD
-        );
+    let deadline = state.target_deadline.unwrap().min(started + SAMPLE_MAX_AGE);
+    match Setting::Curve(new_curve).ensure_before(config, Some(deadline)) {
+        Ok(result) => {
+            info!(target_flow, flow_desired=fd, old_curve=cb, %result, "inner adjustment")
+        }
+        Err(error) => {
+            let reason = format!("inner control suspended: {error:#}");
+            error!("{reason}");
+            handback(config, &mut state, Mode::Disabled, &reason)?;
+        }
     }
-
-    info!(
-        "inner: target_flow={:.1} flow_desired={:.1} error={:.1} curve {:.2}->{:.2} ({})",
-        target_flow, fd, error, cb, new_curve, res
-    );
-
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Control loop (two-loop architecture)
-// ---------------------------------------------------------------------------
-
-fn control_loop(
-    config: Config,
-    runtime: Arc<Mutex<RuntimeState>>,
-    forecast_cache: Arc<Mutex<Option<ForecastCache>>>,
-) {
+fn control_loop(service: ServiceState) {
     let client = Client::builder()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
         .build()
-        .expect("failed to build HTTP client");
-    let start = Instant::now();
-
-    // Phase 1a startup: force Z1OpMode=night to disable Optimum Start and day/night transitions.
-    // Night mode uses Z1NightTemp=19°C. Gives zero overnight rad output (cleanest "off").
-    // Curve runs 0.40-1.24 across -5 to 15°C operating range; inner loop converges regardless.
-    // Skip if mode is Disabled — baseline should remain intact.
-    {
-        let state = runtime.lock().unwrap();
-        if state.mode == Mode::Disabled || state.mode == Mode::MonitorOnly {
-            info!(
-                "startup: mode is {:?}, skipping eBUS initialisation",
-                state.mode
-            );
-        } else {
-            drop(state);
-            match reinitialize_ebus(&config) {
-                Ok(results) => {
-                    for r in &results {
-                        info!("startup: {}", r);
-                    }
+        .expect("build forecast client");
+    let forecast = Arc::new(Mutex::new(None));
+    let mut last_outer = None;
+    let mut last_activation = None;
+    while !service.stopping.load(Ordering::Acquire) {
+        if Instant::now() >= service.ready_at {
+            let activation = {
+                let state = service.runtime.lock().unwrap();
+                state.verified_at.filter(|_| state.mode.is_active())
+            };
+            if activation != last_activation
+                || last_outer.is_none_or(|last: Instant| {
+                    last.elapsed().as_secs() >= service.config.control_every_seconds
+                })
+            {
+                last_outer = Some(Instant::now());
+                last_activation = activation;
+                if let Err(err) = run_outer_cycle(&service, &client, &forecast) {
+                    error!("outer cycle failed: {err:#}");
                 }
-                Err(e) => error!("startup: reinitialize_ebus failed: {}", e),
+            }
+            if let Err(err) = run_inner_cycle(&service) {
+                error!("inner cycle failed: {err:#}");
             }
         }
-    }
-
-    // Clear DHW timer dedup state so sync_morning_dhw_timer re-evaluates
-    // on the first outer tick. Without this, a previous (possibly failed)
-    // timer write may suppress the retry indefinitely.
-    {
-        let mut state = runtime.lock().unwrap();
-        state.last_dhw_timer_weekday = None;
-        state.last_dhw_timer_morning_enabled = None;
-    }
-
-    let mut last_outer = Instant::now() - Duration::from_secs(config.control_every_seconds);
-
-    loop {
-        std::thread::sleep(Duration::from_secs(config.sample_every_seconds));
-
-        if start.elapsed().as_secs() < config.startup_grace_seconds {
-            continue;
-        }
-
-        // Outer loop (every control_every_seconds = 900s)
-        if last_outer.elapsed().as_secs() >= config.control_every_seconds {
-            last_outer = Instant::now();
-            let outer_start = Instant::now();
-            if let Err(err) = run_outer_cycle(&config, &runtime, &client, &forecast_cache) {
-                error!("outer cycle failed: {err:#}");
-            }
-            let outer_elapsed = outer_start.elapsed();
-            if outer_elapsed.as_secs() > 120 {
-                warn!(
-                    "outer cycle took {:.0}s (>120s) — possible I/O hang",
-                    outer_elapsed.as_secs_f64()
-                );
-            }
-        }
-
-        // Inner loop (every tick = 60s)
-        if let Err(err) = run_inner_cycle(&config, &runtime) {
-            error!("inner cycle failed: {err:#}");
-        }
+        std::thread::park_timeout(Duration::from_secs(service.config.sample_every_seconds));
     }
 }
 
@@ -2503,123 +2317,305 @@ fn build_status_snapshot(config: &Config, runtime: RuntimeState) -> StatusSnapsh
     }
 }
 
-async fn api_status(State(state): State<ServiceState>) -> Json<StatusResponse> {
-    let runtime = state.runtime.lock().unwrap().clone();
-    Json(StatusResponse {
-        mode: runtime.mode,
-        away_until: runtime.away_until,
-        last_reason: runtime.last_reason,
-        target_flow_c: runtime.target_flow_c,
-    })
+fn handback(
+    config: &Config,
+    state: &mut RuntimeState,
+    mode: Mode,
+    reason: &str,
+) -> Result<Vec<String>> {
+    debug_assert!(!mode.is_active());
+    state.mode = mode;
+    state.away_until = None;
+    state.clear_target();
+    state.verified_at = None;
+    state.needs_handback = true;
+    state.last_reason = format!("{reason}; handback pending");
+
+    // Stop adaptive control in memory even if local persistence fails. Still
+    // try to hand back physical control and never report a partial success.
+    let marker = save_runtime_state(&config.state_file, state);
+    let results = match restore_baseline(config) {
+        Ok(results) => results,
+        Err(error) => {
+            state.last_reason = format!("{reason}; {error:#}");
+            let _ = save_runtime_state(&config.state_file, state);
+            return Err(error).context("heating handback remains pending");
+        }
+    };
+    marker.context("save pending handback marker")?;
+    let mut verified = state.clone();
+    verified.needs_handback = false;
+    verified.heating_off = false;
+    verified.verified_at = Some(Utc::now());
+    verified.last_reason = reason.into();
+    save_runtime_state(&config.state_file, &verified).context("persist verified handback")?;
+    *state = verified;
+    Ok(results)
 }
 
-async fn set_mode(
-    state: &ServiceState,
-    mode: Mode,
-    away_until: Option<DateTime<Utc>>,
+fn recover_if_needed(
+    config: &Config,
+    state: &mut RuntimeState,
     reason: &str,
-) -> Result<()> {
-    let previous_mode = {
-        let runtime = state.runtime.lock().unwrap();
-        runtime.mode
-    };
-
-    // Transitioning from Disabled → active mode: re-run startup eBUS writes
-    let is_activating = (previous_mode == Mode::Disabled || previous_mode == Mode::MonitorOnly)
-        && mode != Mode::Disabled
-        && mode != Mode::MonitorOnly;
-
-    if is_activating {
-        match reinitialize_ebus(&state.config) {
-            Ok(results) => {
-                for r in &results {
-                    tracing::info!("reinitialize: {}", r);
-                }
-            }
-            Err(e) => tracing::error!("reinitialize_ebus failed: {}", e),
-        }
+) -> Result<Vec<String>> {
+    if state.recovery_required() {
+        handback(config, state, Mode::Disabled, reason)
+    } else {
+        Ok(Vec::new())
     }
+}
 
-    let mut runtime = state.runtime.lock().unwrap();
-    runtime.mode = mode;
-    runtime.away_until = away_until;
-    runtime.last_reason = reason.to_string();
-    // Clear DHW dedup state on mode change so timers re-evaluate
-    if is_activating {
-        runtime.last_dhw_timer_weekday = None;
-        runtime.last_dhw_timer_morning_enabled = None;
-    }
-    save_runtime_state(&state.config.state_file, &runtime)?;
+fn validate_baseline(config: &Config) -> Result<()> {
+    ensure!(
+        config.baseline.z1_op_mode == "auto",
+        "heating handback baseline.z1_op_mode must be auto"
+    );
+    Setting::Curve(config.baseline.hc1_heat_curve).fields()?;
     Ok(())
 }
 
-async fn api_mode_occupied(State(state): State<ServiceState>) -> Json<serde_json::Value> {
-    let result = set_mode(&state, Mode::Occupied, None, "HTTP occupied").await;
-    Json(serde_json::json!({"ok": result.is_ok(), "mode": "occupied"}))
+fn validate_control_config(config: &Config) -> Result<()> {
+    let model = &config.model;
+    ensure!(
+        (1..=1800).contains(&config.control_every_seconds)
+            && (1..=config.control_every_seconds).contains(&config.sample_every_seconds)
+            && config.startup_grace_seconds <= 3600,
+        "invalid control/sample/grace timing"
+    );
+    ensure!(
+        (15.0..=25.0).contains(&model.target_leather_c)
+            && model.setpoint_c == 19.0
+            && (0.5..=3.0).contains(&model.heat_curve_exponent)
+            && (1.0..=12.0).contains(&model.default_delta_t_c)
+            && (0.0..=1.0).contains(&model.curve_deadband)
+            && (0.0..=1.0).contains(&model.inner_loop_gain)
+            && (0.0..=10.0).contains(&model.inner_loop_deadband_c)
+            && (0.0..=0.2).contains(&model.inner_loop_max_step),
+        "invalid adaptive model bounds"
+    );
+    ensure!(
+        parse_time(&model.waking_start)
+            .zip(parse_time(&model.waking_end))
+            .is_some_and(|(start, end)| start < end),
+        "invalid waking interval"
+    );
+    Ok(())
 }
 
-async fn api_mode_short_absence(State(state): State<ServiceState>) -> Json<serde_json::Value> {
-    let result = set_mode(&state, Mode::ShortAbsence, None, "HTTP short_absence").await;
-    Json(serde_json::json!({"ok": result.is_ok(), "mode": "short_absence"}))
+fn activate(
+    config: &Config,
+    state: &mut RuntimeState,
+    mode: Mode,
+    away_until: Option<DateTime<Utc>>,
+    reason: &str,
+) -> Result<Vec<String>> {
+    let was_active = state.mode.is_active();
+    // Durably record physical ownership before the first actuator write.
+    if !was_active {
+        let mut pending = state.clone();
+        pending.needs_handback = true;
+        pending.verified_at = None;
+        pending.clear_target();
+        save_runtime_state(&config.state_file, &pending).context("arm heating recovery")?;
+        *state = pending;
+    }
+
+    let mut finish = || -> Result<Vec<String>> {
+        let results = if !was_active {
+            reinitialize_ebus(config)?
+        } else {
+            let mut verified = Vec::new();
+            Setting::MinFlow(MinFlow::Adaptive).verify(config)?;
+            let curve = parse_f64(ebusd_read(config, "700", "Hc1HeatCurve"))
+                .filter(|v| valid_curve(*v))
+                .context("missing or invalid heating curve")?;
+            verified.push(format!("Hc1HeatCurve={curve:.2} (verified)"));
+            verified.push(Setting::Zone(ZoneMode::Night).ensure(config)?);
+            verified
+        };
+        ensure!(
+            away_until.is_none_or(|t| t > Utc::now()),
+            "away return elapsed during activation"
+        );
+        let mut verified = state.clone();
+        verified.mode = mode;
+        verified.away_until = away_until;
+        verified.heating_off = false;
+        verified.clear_target();
+        verified.verified_at = Some(Utc::now());
+        verified.last_reason = reason.into();
+        save_runtime_state(&config.state_file, &verified).context("persist verified activation")?;
+        *state = verified;
+        Ok(results)
+    };
+    match finish() {
+        Ok(results) => Ok(results),
+        Err(error) => match handback(config, state, Mode::Disabled, "activation failed") {
+            Ok(_) => Err(error).context("activation failed; heating returned to Vaillant"),
+            Err(recovery) => Err(error).context(format!("activation failed; {recovery:#}")),
+        },
+    }
 }
 
-async fn api_mode_disabled(State(state): State<ServiceState>) -> Json<serde_json::Value> {
-    let result = set_mode(&state, Mode::Disabled, None, "HTTP disabled").await;
-    Json(serde_json::json!({"ok": result.is_ok(), "mode": "disabled"}))
+fn set_mode(
+    service: &ServiceState,
+    state: &mut RuntimeState,
+    mode: Mode,
+    away_until: Option<DateTime<Utc>>,
+    reason: &str,
+) -> Result<Vec<String>> {
+    ensure!(
+        !service.stopping.load(Ordering::Acquire),
+        "controller is stopping"
+    );
+    let config = &service.config;
+    if !mode.is_active() {
+        return handback(config, state, mode, reason);
+    }
+    ensure!(
+        Instant::now() >= service.ready_at,
+        "startup grace still in effect"
+    );
+    ensure!(
+        state.mode.is_active() || !state.recovery_required(),
+        "complete heating handback before activation"
+    );
+    ensure!(
+        away_until.is_none_or(|t| t > Utc::now()),
+        "away return elapsed while queued"
+    );
+    let room =
+        control_room_sample(config).context("activation requires fresh Leather temperature")?;
+    let outside =
+        outside_temperature(config).context("activation requires valid outdoor temperature")?;
+    ensure!(outside <= 17.0, "outdoors above adaptive heating limit");
+    let max_flow = parse_f64(ebusd_read(config, "700", "Hc1MaxFlowTempDesired"));
+    ensure!(
+        max_flow.is_some_and(|v| (19.0..=45.0).contains(&v)),
+        "activation requires a verified VRC 700 max heating flow of at most 45°C"
+    );
+    let night_setpoint = parse_f64(ebusd_read(config, "700", "Z1NightTemp"));
+    ensure!(
+        night_setpoint == Some(config.model.setpoint_c),
+        "activation requires VRC 700 Z1NightTemp={}°C",
+        config.model.setpoint_c
+    );
+    let status = ebusd_read(config, "hmu", "RunDataStatuscode")?;
+    ensure!(
+        heating_status(Some(&status)),
+        "heat pump is busy or status is unknown: {status:?}"
+    );
+    ensure!(
+        room.remaining(Utc::now()).is_some(),
+        "Leather sample expired before activation"
+    );
+    ensure!(
+        !service.stopping.load(Ordering::Acquire),
+        "controller is stopping"
+    );
+    activate(config, state, mode, away_until, reason)
 }
 
-async fn api_mode_monitor_only(State(state): State<ServiceState>) -> Json<serde_json::Value> {
-    let result = set_mode(&state, Mode::MonitorOnly, None, "HTTP monitor_only").await;
-    Json(serde_json::json!({"ok": result.is_ok(), "mode": "monitor_only"}))
+async fn api_status(State(service): State<ServiceState>) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || {
+        StatusResponse::from(&*service.runtime.lock().unwrap())
+    })
+    .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn change_mode(
+    service: ServiceState,
+    mode: Mode,
+    away_until: Option<DateTime<Utc>>,
+    reason: &'static str,
+) -> impl IntoResponse {
+    if mode == Mode::AwayUntil && !away_until.is_some_and(|time| time > Utc::now()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false, "error": "return_at must be in the future",
+            })),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut state = service.runtime.lock().unwrap();
+        let result = set_mode(&service, &mut state, mode, away_until, reason);
+        let mut response = serde_json::json!(StatusResponse::from(&*state));
+        match result {
+            Ok(registers) => {
+                response["ok"] = true.into();
+                response["verified"] = serde_json::json!(registers);
+                response["action"] = if mode.is_active() {
+                    "activated"
+                } else {
+                    "handed_back"
+                }
+                .into();
+                if !mode.is_active() {
+                    response["restored"] = response["verified"].clone();
+                }
+                if let Some(return_at) = away_until {
+                    response["return_at"] = serde_json::json!(return_at);
+                }
+                (StatusCode::OK, Json(response))
+            }
+            Err(error) => {
+                error!("{error:#}");
+                response["ok"] = false.into();
+                response["error"] = format!("{error:#}").into();
+                (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": "mode transition failed"})),
+        )
+    })
+}
+
+async fn api_mode_occupied(State(state): State<ServiceState>) -> impl IntoResponse {
+    change_mode(state, Mode::Occupied, None, "HTTP occupied").await
+}
+
+async fn api_mode_short_absence(State(state): State<ServiceState>) -> impl IntoResponse {
+    change_mode(state, Mode::ShortAbsence, None, "HTTP short_absence").await
+}
+
+async fn api_mode_disabled(State(state): State<ServiceState>) -> impl IntoResponse {
+    change_mode(state, Mode::Disabled, None, "HTTP disabled").await
+}
+
+async fn api_mode_monitor_only(State(state): State<ServiceState>) -> impl IntoResponse {
+    change_mode(state, Mode::MonitorOnly, None, "HTTP monitor_only").await
 }
 
 async fn api_mode_away(
     State(state): State<ServiceState>,
     Json(body): Json<AwayRequest>,
-) -> Json<serde_json::Value> {
-    let result = set_mode(
-        &state,
+) -> impl IntoResponse {
+    change_mode(
+        state,
         Mode::AwayUntil,
         Some(body.return_at),
         "HTTP away_until",
     )
-    .await;
-    Json(
-        serde_json::json!({"ok": result.is_ok(), "mode": "away_until", "return_at": body.return_at}),
-    )
+    .await
 }
 
-async fn api_kill(State(state): State<ServiceState>) -> Json<serde_json::Value> {
-    let current_mode = {
-        let runtime = state.runtime.lock().unwrap();
-        runtime.mode
-    };
-
-    if current_mode == Mode::Disabled {
-        // Toggle ON: re-activate (set_mode handles reinitialize_ebus)
-        let mode = set_mode(&state, Mode::Occupied, None, "HTTP kill toggle / resume").await;
-        Json(serde_json::json!({
-            "ok": mode.is_ok(),
-            "action": "resumed",
-            "mode": "occupied"
-        }))
-    } else {
-        // Toggle OFF: restore baseline + disable
-        let restore = restore_baseline(&state.config);
-        let mode = set_mode(&state, Mode::Disabled, None, "HTTP kill / baseline restore").await;
-        Json(serde_json::json!({
-            "ok": restore.is_ok() && mode.is_ok(),
-            "action": "killed",
-            "restored": restore.unwrap_or_default(),
-            "mode": "disabled"
-        }))
-    }
+async fn api_kill(State(state): State<ServiceState>) -> impl IntoResponse {
+    change_mode(state, Mode::Disabled, None, "HTTP kill / heating handback").await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use proptest::prelude::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -2645,25 +2641,14 @@ mod tests {
         format!("http://{}", addr)
     }
 
-    fn serve_ebusd_once(reply: &'static str) -> (u16, thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test eBUS server");
-        let port = listener.local_addr().expect("test eBUS server addr").port();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept test eBUS client");
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).expect("read test eBUS command");
-            stream
-                .write_all(reply.as_bytes())
-                .expect("write test eBUS reply");
-            String::from_utf8_lossy(&buf[..n]).trim().to_string()
-        });
-        (port, handle)
+    fn forecast_time(hour: u32) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(&format!("2026-04-05T{hour:02}:00"), "%Y-%m-%dT%H:%M")
+            .unwrap()
     }
 
     fn sample_forecast_hour(hour: u32, temperature_c: f64) -> ForecastHour {
         ForecastHour {
-            time: format!("2026-04-05T{:02}:00", hour),
-            hour,
+            time: forecast_time(hour).format("%Y-%m-%dT%H:%M").to_string(),
             temperature_c,
             humidity_pct: 80.0,
             direct_radiation_w_m2: 0.0,
@@ -2702,13 +2687,487 @@ mod tests {
 
         let runtime = RuntimeState {
             mode,
+            needs_handback: mode.is_active(),
             ..RuntimeState::default()
         };
 
         ServiceState {
             config,
             runtime: Arc::new(Mutex::new(runtime)),
+            stopping: Arc::new(AtomicBool::new(false)),
+            ready_at: Instant::now(),
         }
+    }
+
+    fn ebus_script(script: Vec<(&'static str, &'static str)>) -> (u16, thread::JoinHandle<()>) {
+        ebus_script_with_hook(script, |_| {})
+    }
+
+    fn ebus_script_with_hook(
+        script: Vec<(&'static str, &'static str)>,
+        mut before_reply: impl FnMut(&str) + Send + 'static,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = thread::spawn(move || {
+            for (expected, reply) in script {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(e) => panic!("expected {expected:?}: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut command = String::new();
+                stream.read_to_string(&mut command).unwrap();
+                assert_eq!(command, format!("{expected}\n"));
+                before_reply(expected);
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (port, worker)
+    }
+
+    const BASELINE_READS: [(&str, &str); 3] = [
+        ("read -f -c 700 Hc1HeatCurve", "0.55000001\n\n"),
+        ("read -f -c 700 Hc1MinFlowTempDesired", "20.0\n\n"),
+        ("read -f -c 700 Z1OpMode", "auto\n\n"),
+    ];
+
+    fn script_service(
+        mode: Mode,
+        script: Vec<(&'static str, &'static str)>,
+    ) -> (ServiceState, thread::JoinHandle<()>) {
+        let (port, worker) = ebus_script(script);
+        let mut service = test_service_state(mode);
+        service.config.ebusd_port = port;
+        (service, worker)
+    }
+
+    #[test]
+    fn handback_is_heating_only_and_idempotent_even_after_kill() {
+        let mut script = vec![
+            ("read -f -c 700 Hc1HeatCurve", "0.73"),
+            ("write -c 700 Hc1HeatCurve 0.55", "done"),
+            BASELINE_READS[0],
+            ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
+            ("write -c 700 Hc1MinFlowTempDesired 20", "done\n"),
+            BASELINE_READS[1],
+            ("read -f -c 700 Z1OpMode", "off"),
+            ("write -c 700 Z1OpMode auto", "done\n"),
+            BASELINE_READS[2],
+        ];
+        script.extend(BASELINE_READS); // repeated disable must read, not write
+        let (service, peer) = script_service(Mode::Occupied, script);
+        let mut state = service.runtime.lock().unwrap();
+        state.heating_off = true;
+        state.target_flow_c = Some(32.0);
+        state.target_deadline = Some(Instant::now() + Duration::from_secs(60));
+        for reason in ["kill", "repeat kill"] {
+            let result = set_mode(&service, &mut state, Mode::Disabled, None, reason).unwrap();
+            assert_eq!(result.len(), 3);
+            assert!(!state.recovery_required());
+            assert!(state.verified_at.is_some());
+            assert!(state.target_flow_c.is_none());
+            assert_eq!(
+                load_runtime_state(&service.config.state_file).unwrap().mode,
+                Mode::Disabled
+            );
+        }
+        peer.join().unwrap();
+        fs::remove_file(&service.config.state_file).unwrap();
+    }
+
+    #[test]
+    fn handback_rejects_err_empty_and_wrong_readback_and_keeps_recovery_armed() {
+        for (ack, readback) in [("ERR: failed", None), ("", None), ("done", Some("night"))] {
+            let mut script = BASELINE_READS[..2].to_vec();
+            script.extend([
+                ("read -f -c 700 Z1OpMode", "night"),
+                ("write -c 700 Z1OpMode auto", ack),
+            ]);
+            if let Some(actual) = readback {
+                script.push(("read -f -c 700 Z1OpMode", actual));
+            }
+            script.extend(BASELINE_READS);
+            let (service, peer) = script_service(Mode::Occupied, script);
+            let mut state = service.runtime.lock().unwrap();
+            assert!(handback(&service.config, &mut state, Mode::Disabled, "test").is_err());
+            let mut saved = load_runtime_state(&service.config.state_file).unwrap();
+            assert_eq!(saved.mode, Mode::Disabled);
+            assert!(saved.recovery_required());
+            assert!(saved.verified_at.is_none());
+            assert_eq!(
+                recover_if_needed(&service.config, &mut saved, "post-exit retry")
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert!(!saved.recovery_required());
+            peer.join().unwrap();
+            fs::remove_file(&service.config.state_file).unwrap();
+        }
+    }
+
+    #[test]
+    fn verified_activation_arms_recovery_and_clears_previous_target() {
+        let (service, peer) = script_service(
+            Mode::MonitorOnly,
+            vec![
+                BASELINE_READS[0],
+                BASELINE_READS[1],
+                ("write -c 700 Hc1MinFlowTempDesired 19", "done"),
+                ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
+                BASELINE_READS[2],
+                ("write -c 700 Z1OpMode night", "done"),
+                ("read -f -c 700 Z1OpMode", "night"),
+            ],
+        );
+        let mut state = service.runtime.lock().unwrap();
+        state.target_flow_c = Some(35.0);
+        state.target_deadline = Some(Instant::now() + Duration::from_secs(60));
+        activate(
+            &service.config,
+            &mut state,
+            Mode::Occupied,
+            None,
+            "explicit",
+        )
+        .unwrap();
+        assert_eq!(state.mode, Mode::Occupied);
+        assert!(state.needs_handback);
+        assert!(state.verified_at.is_some());
+        let saved = load_runtime_state(&service.config.state_file).unwrap();
+        assert!(saved.recovery_required() && saved.target_flow_c.is_none());
+        peer.join().unwrap();
+        fs::remove_file(&service.config.state_file).unwrap();
+    }
+
+    #[test]
+    fn activation_failure_never_publishes_active_and_rolls_back_heating() {
+        let (service, peer) = script_service(
+            Mode::Disabled,
+            vec![
+                BASELINE_READS[0],
+                BASELINE_READS[1],
+                ("write -c 700 Hc1MinFlowTempDesired 19", "done"),
+                ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
+                BASELINE_READS[2],
+                ("write -c 700 Z1OpMode night", "done"),
+                BASELINE_READS[2], // mismatched activation readback
+                BASELINE_READS[0],
+                ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
+                ("write -c 700 Hc1MinFlowTempDesired 20", "done"),
+                BASELINE_READS[1],
+                BASELINE_READS[2],
+            ],
+        );
+        let mut state = service.runtime.lock().unwrap();
+        assert!(activate(
+            &service.config,
+            &mut state,
+            Mode::Occupied,
+            None,
+            "explicit"
+        )
+        .is_err());
+        assert_eq!(state.mode, Mode::Disabled);
+        assert!(!state.recovery_required());
+        assert_eq!(
+            load_runtime_state(&service.config.state_file).unwrap().mode,
+            Mode::Disabled
+        );
+        peer.join().unwrap();
+        fs::remove_file(&service.config.state_file).unwrap();
+    }
+
+    #[test]
+    fn clean_startup_and_post_exit_do_not_touch_ebus() {
+        let service = test_service_state(Mode::Disabled);
+        let mut state = load_runtime_state(&service.config.state_file).unwrap();
+        assert_eq!(state.mode, Mode::Disabled);
+        assert!(recover_if_needed(&service.config, &mut state, "startup")
+            .unwrap()
+            .is_empty());
+        assert!(!service.config.state_file.exists());
+        state.mode = Mode::MonitorOnly;
+        assert!(recover_if_needed(&service.config, &mut state, "post exit")
+            .unwrap()
+            .is_empty());
+        assert!(!service.config.state_file.exists());
+    }
+
+    #[test]
+    fn writer_lock_excludes_cli_and_service_for_same_state() {
+        let config = test_service_state(Mode::Disabled).config;
+        let first = lock_controller(&config).unwrap();
+        assert!(lock_controller(&config).is_err());
+        drop(first);
+        assert!(lock_controller(&config).is_ok());
+        fs::remove_file(config.state_file.with_extension("writer.lock")).unwrap();
+    }
+
+    #[test]
+    fn old_or_invalid_inner_targets_are_never_used() {
+        let service = test_service_state(Mode::Occupied);
+        let path = &service.config.state_file;
+        for (target, deadline) in [
+            (34.0, None),
+            (34.0, Some(Instant::now() - Duration::from_secs(1))),
+            (f64::NAN, Some(Instant::now() + Duration::from_secs(60))),
+            (50.0, Some(Instant::now() + Duration::from_secs(60))),
+        ] {
+            let mut state = service.runtime.lock().unwrap();
+            state.target_flow_c = Some(target);
+            state.target_deadline = deadline;
+            drop(state);
+            run_inner_cycle(&service).unwrap();
+            assert!(service.runtime.lock().unwrap().target_flow_c.is_none());
+        }
+        fs::write(
+            path,
+            "mode = 'occupied'\nlast_reason = 'old'\ntarget_flow_c = 34.0\n",
+        )
+        .unwrap();
+        let state = load_runtime_state(path).unwrap();
+        assert_eq!(state.mode, Mode::Occupied); // old active file requires recovery
+        assert!(state.recovery_required());
+        assert!(state.inner_target(Instant::now()).is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_control_inputs_fail_closed() {
+        let now = Utc::now();
+        for (temperature, time) in [
+            (f64::NAN, now),
+            (70.0, now),
+            (0.0, now),
+            (20.0, now - chrono::TimeDelta::minutes(30)),
+            (20.0, now + chrono::TimeDelta::seconds(1)),
+        ] {
+            assert!(RoomSample { temperature, time }.remaining(now).is_none());
+        }
+        assert!(RoomSample {
+            temperature: 20.0,
+            time: now
+        }
+        .remaining(now)
+        .is_some());
+        for status in [
+            None,
+            Some("Warm_Water_Compressor_active"),
+            Some("Defrost"),
+            Some("ERR: timeout"),
+            Some("Heating_Unknown"),
+            Some("-"),
+        ] {
+            assert!(!heating_status(status));
+        }
+        assert!(heating_status(Some("Heating_Compressor_active")));
+        assert!(parse_f64(Ok("NaN".into())).is_none());
+        let mut config = test_config();
+        assert!(validate_control_config(&config).is_ok());
+        config.model.inner_loop_max_step = -1.0;
+        assert!(validate_control_config(&config).is_err());
+    }
+
+    #[test]
+    fn outer_coast_and_recovery_use_only_verified_zone_writes() {
+        let (service, peer) = script_service(
+            Mode::Occupied,
+            vec![
+                ("read -f -c 700 Z1OpMode", "night"),
+                ("write -c 700 Z1OpMode off", "done"),
+                ("read -f -c 700 Z1OpMode", "off"),
+                ("read -f -c 700 Z1OpMode", "off"),
+                ("write -c 700 Z1OpMode night", "done"),
+                ("read -f -c 700 Z1OpMode", "night"),
+            ],
+        );
+        let mut sample = HeatingSample {
+            status: Some("Heating_Compressor_active".into()),
+            outside: Some(5.0),
+            flow_desired: Some(32.0),
+            flow_actual: Some(31.0),
+            return_actual: Some(28.0),
+            curve: Some(0.55),
+            started: Instant::now(),
+        };
+        use chrono::TimeZone;
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 29, 1, 0, 0)
+            .single()
+            .unwrap();
+        let mut state = service.runtime.lock().unwrap();
+        let fresh = RoomSample {
+            temperature: 21.0,
+            time: Utc::now(),
+        };
+        let mut entry = sample_decision_log();
+        let mut config = service.config.clone();
+        outer_heating(
+            &config,
+            &mut state,
+            &sample,
+            Some(fresh),
+            None,
+            now,
+            &mut entry,
+        )
+        .unwrap();
+        assert!(state.heating_off && state.target_flow_c.is_none());
+
+        sample.status = Some("Warm_Water_Compressor_active".into());
+        outer_heating(&config, &mut state, &sample, None, None, now, &mut entry).unwrap();
+        assert_eq!(entry.action, "hold_busy");
+        sample.status = None;
+        assert!(outer_heating(
+            &config,
+            &mut state,
+            &sample,
+            Some(fresh),
+            None,
+            now,
+            &mut entry
+        )
+        .is_err());
+        assert!(state.heating_off && state.target_flow_c.is_none());
+
+        // In this case the only adjustment on leaving coast should be the zone.
+        sample.status = Some("Heating_Compressor_active".into());
+        config.model.curve_deadband = 1.0;
+        let below_floor = RoomSample {
+            temperature: 19.0,
+            ..fresh
+        };
+        outer_heating(
+            &config,
+            &mut state,
+            &sample,
+            Some(below_floor),
+            None,
+            now,
+            &mut entry,
+        )
+        .unwrap();
+        assert!(!state.heating_off && state.inner_target(Instant::now()).is_some());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_or_expired_pre_read_never_sends_a_write() {
+        for reply in ["-", "ERR: timeout", "", "NaN", "done\nERR: timeout", "0.73"] {
+            let (service, peer) =
+                script_service(Mode::Disabled, vec![("read -f -c 700 Hc1HeatCurve", reply)]);
+            let deadline = (reply == "0.73").then(|| Instant::now() - Duration::from_secs(1));
+            assert!(Setting::Curve(0.55)
+                .ensure_before(&service.config, deadline)
+                .is_err());
+            peer.join().unwrap();
+        }
+        let service = test_service_state(Mode::Disabled);
+        for v in [f64::NAN, f64::INFINITY, 0.0, 4.01] {
+            assert!(Setting::Curve(v).fields().is_err());
+        }
+        assert_eq!(service.config.baseline.z1_op_mode, "auto");
+    }
+
+    #[tokio::test]
+    async fn kill_http_is_not_a_resume_toggle_and_expired_away_is_rejected() {
+        let (service, peer) = script_service(Mode::Disabled, BASELINE_READS.to_vec());
+        let response = api_kill(State(service.clone())).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["mode"], "disabled");
+        assert_eq!(body["write_scope"], "heating_only");
+        assert_eq!(body["handback_pending"], false);
+        let response = api_mode_away(
+            State(service.clone()),
+            Json(AwayRequest {
+                return_at: Utc::now() - chrono::TimeDelta::minutes(1),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        peer.join().unwrap();
+        fs::remove_file(&service.config.state_file).unwrap();
+    }
+
+    #[test]
+    fn stop_drains_inflight_adjustment_and_rejects_later_modes() {
+        let mut script = vec![
+            ("read -f -c 700 Hc1ActualFlowTempDesired", "30"),
+            ("read -f -c 700 Hc1HeatCurve", "0.55"),
+            ("read -f -c 700 DisplayedOutsideTemp", "5"),
+            ("read -f -c 700 Z1OpMode", "night"),
+            (
+                "read -f -c hmu RunDataStatuscode",
+                "Heating_Compressor_active",
+            ),
+            ("read -f -c 700 Hc1HeatCurve", "0.55"),
+            ("write -c 700 Hc1HeatCurve 0.75", "done"),
+            ("read -f -c 700 Hc1HeatCurve", "0.75"),
+            ("read -f -c 700 Hc1HeatCurve", "0.75"),
+            ("write -c 700 Hc1HeatCurve 0.55", "done"),
+        ];
+        script.extend([
+            BASELINE_READS[0],
+            BASELINE_READS[1],
+            ("read -f -c 700 Z1OpMode", "night"),
+            ("write -c 700 Z1OpMode auto", "done"),
+            BASELINE_READS[2],
+        ]);
+        let (write_started, started) = std::sync::mpsc::channel();
+        let (send_ack, ack) = std::sync::mpsc::channel();
+        let (port, peer) = ebus_script_with_hook(script, move |cmd| {
+            if cmd == "write -c 700 Hc1HeatCurve 0.75" {
+                write_started.send(()).unwrap();
+                ack.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        });
+        let mut service = test_service_state(Mode::Occupied);
+        service.config.ebusd_port = port;
+        {
+            let mut state = service.runtime.lock().unwrap();
+            state.target_flow_c = Some(34.0);
+            state.target_deadline = Some(Instant::now() + Duration::from_secs(30));
+        }
+        let writing = service.clone();
+        let inner = thread::spawn(move || run_inner_cycle(&writing).unwrap());
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        service.stopping.store(true, Ordering::Release);
+        assert!(
+            service.runtime.try_lock().is_err(),
+            "write must hold the gate until verified"
+        );
+        let shutdown = service.clone();
+        let stop = thread::spawn(move || {
+            let mut state = shutdown.runtime.lock().unwrap();
+            assert!(set_mode(&shutdown, &mut state, Mode::Occupied, None, "late HTTP").is_err());
+            recover_if_needed(&shutdown.config, &mut state, "SIGTERM").unwrap();
+        });
+        send_ack.send(()).unwrap();
+        inner.join().unwrap();
+        stop.join().unwrap();
+        run_inner_cycle(&service).unwrap();
+        peer.join().unwrap();
+        fs::remove_file(&service.config.state_file).unwrap();
     }
 
     // @lat: [[tests#Adaptive heating controller#Overnight target stays at the comfort floor until waking]]
@@ -2941,48 +3400,6 @@ mod tests {
         );
     }
 
-    // @lat: [[tests#Controller tariff and timer helpers#DHW slot mapping respects tariff boundaries]]
-    #[test]
-    fn current_dhw_slot_maps_expected_tariff_boundaries() {
-        let config = test_config();
-
-        assert_eq!(
-            current_dhw_slot(&config, NaiveTime::from_hms_opt(0, 30, 0).unwrap()),
-            Some("overnight_battery")
-        );
-        assert_eq!(
-            current_dhw_slot(&config, NaiveTime::from_hms_opt(4, 0, 0).unwrap()),
-            Some("cosy_morning")
-        );
-        assert_eq!(
-            current_dhw_slot(&config, NaiveTime::from_hms_opt(13, 0, 0).unwrap()),
-            Some("afternoon_fallback")
-        );
-        assert_eq!(
-            current_dhw_slot(&config, NaiveTime::from_hms_opt(22, 30, 0).unwrap()),
-            Some("evening_bank")
-        );
-        assert_eq!(
-            current_dhw_slot(&config, NaiveTime::from_hms_opt(10, 0, 0).unwrap()),
-            None
-        );
-    }
-
-    // @lat: [[tests#Controller tariff and timer helpers#Morning DHW timer skip uses dash-colon padding]]
-    #[test]
-    fn dhw_timer_payload_skips_morning_window_and_uses_padding_marker() {
-        let config = test_config();
-
-        assert_eq!(
-            dhw_timer_payload(&config, true),
-            "04:00;07:00;13:00;16:00;22:00;-:-"
-        );
-        assert_eq!(
-            dhw_timer_payload(&config, false),
-            "13:00;16:00;22:00;-:-;-:-;-:-"
-        );
-    }
-
     // @lat: [[tests#Controller tariff and timer helpers#Midnight tariff-window end normalizes for runtime matching]]
     #[test]
     fn midnight_tariff_window_end_normalizes_for_runtime_matching() {
@@ -2997,98 +3414,6 @@ mod tests {
             NaiveTime::from_hms_opt(22, 30, 0).unwrap(),
             &window
         ));
-    }
-
-    // @lat: [[tests#Controller tariff and timer helpers#Midnight tariff-window end encodes as dash-colon for eBUS writes]]
-    #[test]
-    fn midnight_tariff_window_end_encodes_as_dash_colon_for_ebus() {
-        assert_eq!(normalize_window_end_for_ebus("00:00"), "-:-");
-        assert_eq!(normalize_window_end_for_ebus("23:59"), "-:-");
-        assert_eq!(normalize_window_end_for_ebus("23:59\n"), "-:-");
-    }
-
-    // @lat: [[tests#Controller tariff and timer helpers#DHW timer weekday rolls after waking]]
-    #[test]
-    fn target_dhw_timer_weekday_rolls_after_waking() {
-        let waking = NaiveTime::from_hms_opt(7, 0, 0).unwrap();
-        let before = Local.with_ymd_and_hms(2026, 4, 6, 6, 30, 0).unwrap();
-        let after = Local.with_ymd_and_hms(2026, 4, 6, 8, 0, 0).unwrap();
-
-        assert_eq!(target_dhw_timer_weekday(before, waking), Weekday::Mon);
-        assert_eq!(target_dhw_timer_weekday(after, waking), Weekday::Tue);
-    }
-
-    // @lat: [[tests#Controller tariff and timer helpers#Timer dedup skips unchanged morning rewrite state]]
-    #[test]
-    fn sync_morning_dhw_timer_skips_unchanged_state_without_rewriting() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 6, 6, 30, 0).unwrap();
-        let mut state = RuntimeState {
-            last_dhw_timer_weekday: Some("Monday".to_string()),
-            last_dhw_timer_morning_enabled: Some(true),
-            ..RuntimeState::default()
-        };
-
-        let result = sync_morning_dhw_timer(&config, &mut state, now, Some(39.0))
-            .expect("unchanged timer state should skip write before any eBUS call");
-
-        assert!(result.is_none());
-        assert_eq!(state.last_dhw_timer_weekday.as_deref(), Some("Monday"));
-        assert_eq!(state.last_dhw_timer_morning_enabled, Some(true));
-    }
-
-    // @lat: [[tests#Controller tariff and timer helpers#Timer write failures clear dedup state for retry]]
-    #[test]
-    fn sync_morning_dhw_timer_retries_after_err_result() {
-        let mut config = test_config();
-        config.ebusd_host = "127.0.0.1".to_string();
-        let now = Local.with_ymd_and_hms(2026, 4, 6, 6, 30, 0).unwrap();
-        let mut state = RuntimeState {
-            last_dhw_timer_weekday: Some("Sunday".to_string()),
-            last_dhw_timer_morning_enabled: Some(false),
-            ..RuntimeState::default()
-        };
-
-        let (fail_port, fail_handle) = serve_ebusd_once("ERR: write failed\n");
-        config.ebusd_port = fail_port;
-        let fail_log = sync_morning_dhw_timer(&config, &mut state, now, Some(39.0))
-            .expect("ERR payload should still return a log line")
-            .expect("ERR payload should still produce a write log");
-        let fail_command = fail_handle.join().expect("join failed eBUS server");
-
-        assert_eq!(
-            fail_command,
-            "write -c 700 HwcTimer_Monday 04:00;07:00;13:00;16:00;22:00;-:-"
-        );
-        assert!(fail_log.contains("ERR: write failed"));
-        assert_eq!(state.last_dhw_timer_weekday, None);
-        assert_eq!(state.last_dhw_timer_morning_enabled, None);
-
-        let (retry_port, retry_handle) = serve_ebusd_once("done\n");
-        config.ebusd_port = retry_port;
-        let retry_log = sync_morning_dhw_timer(&config, &mut state, now, Some(39.0))
-            .expect("cleared dedup state should allow retry")
-            .expect("retry should perform a fresh write");
-        let retry_command = retry_handle.join().expect("join retry eBUS server");
-
-        assert_eq!(
-            retry_command,
-            "write -c 700 HwcTimer_Monday 04:00;07:00;13:00;16:00;22:00;-:-"
-        );
-        assert!(retry_log.contains("-> done"));
-        assert_eq!(state.last_dhw_timer_weekday.as_deref(), Some("Monday"));
-        assert_eq!(state.last_dhw_timer_morning_enabled, Some(true));
-    }
-
-    // @lat: [[tests#Controller tariff and timer helpers#T1 prediction wraps across midnight]]
-    #[test]
-    fn predict_t1_wraps_across_midnight() {
-        let now = NaiveTime::from_hms_opt(23, 30, 0).unwrap();
-        let target = NaiveTime::from_hms_opt(7, 0, 0).unwrap();
-        let predicted = predict_t1_at_time(45.0, now, target);
-
-        assert!((hours_until_time(now, target) - 7.5).abs() < 1e-9);
-        assert!((predicted - (45.0 - 7.5 * DHW_T1_DECAY_C_PER_H)).abs() < 1e-9);
     }
 
     // @lat: [[tests#Adaptive heating controller#Overnight coast guard near waking]]
@@ -3126,52 +3451,6 @@ mod tests {
         assert_eq!(eco.dhw_event_kwh, DHW_ECO_ELEC_KWH);
         assert!(!normal.adequate_to_next_cosy);
         assert_eq!(normal.dhw_event_kwh, DHW_NORMAL_ELEC_KWH);
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Cosy windows ignore battery gating for DHW]]
-    #[test]
-    fn dhw_scheduler_launches_during_cosy_even_with_low_or_missing_battery_signal() {
-        let config = test_config();
-        let cases = [
-            (
-                Local.with_ymd_and_hms(2026, 4, 5, 4, 30, 0).unwrap(),
-                assess_battery_headroom(Some(0.1), Some("normal")),
-                ":cosy_morning",
-            ),
-            (
-                Local.with_ymd_and_hms(2026, 4, 5, 13, 30, 0).unwrap(),
-                None,
-                ":afternoon_fallback",
-            ),
-            (
-                Local.with_ymd_and_hms(2026, 4, 5, 22, 30, 0).unwrap(),
-                assess_battery_headroom(Some(0.0), Some("normal")),
-                ":evening_bank",
-            ),
-        ];
-
-        for (now, battery, expected_slot_suffix) in cases {
-            let plan = plan_dhw_schedule(
-                &config,
-                now,
-                Some(8.0),
-                Some(39.0),
-                Some(39.0),
-                Some(20.0),
-                Some(221.0),
-                Some("normal"),
-                battery.as_ref(),
-            )
-            .expect("Cosy slots should still produce a DHW plan when charge is needed");
-
-            assert!(plan.launch_now, "expected immediate launch for {}", now);
-            assert!(
-                plan.slot_key.ends_with(expected_slot_suffix),
-                "unexpected slot {}",
-                plan.slot_key
-            );
-            assert!(plan.reason.contains("launch now"));
-        }
     }
 
     proptest! {
@@ -3215,171 +3494,6 @@ mod tests {
             }
         }
 
-        // @lat: [[tests#Adaptive heating controller#predict_t1 always decays from initial value]]
-        #[test]
-        fn predict_t1_always_decays(
-            t1 in 30.0f64..55.0,
-            now_h in 0u32..24,
-            gap_h in 1u32..23,
-        ) {
-            let now = NaiveTime::from_hms_opt(now_h, 0, 0).unwrap();
-            let target_h = (now_h + gap_h) % 24;
-            let target = NaiveTime::from_hms_opt(target_h, 0, 0).unwrap();
-            let predicted = predict_t1_at_time(t1, now, target);
-            prop_assert!(predicted <= t1, "T1 should never increase: t1={t1}, predicted={predicted}");
-        }
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Overnight battery DHW waits without adequate headroom]]
-    #[test]
-    fn dhw_scheduler_waits_until_morning_when_battery_cannot_bridge() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 1, 0, 0).unwrap();
-        let battery = assess_battery_headroom(Some(1.0), Some("normal"));
-        let plan = plan_dhw_schedule(
-            &config,
-            now,
-            Some(6.0),
-            Some(40.6),
-            Some(41.0),
-            Some(20.0),
-            Some(221.0),
-            Some("normal"),
-            battery.as_ref(),
-        )
-        .expect("plan should exist when charge is needed");
-
-        assert!(!plan.launch_now);
-        assert_eq!(plan.battery_adequate_to_next_cosy, Some(false));
-        assert!(plan.reason.contains("wait for next Cosy slot"));
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Eco-mode overnight DHW bypasses the battery gate]]
-    #[test]
-    fn dhw_scheduler_launches_overnight_in_eco_mode_even_without_battery_headroom() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 1, 0, 0).unwrap();
-        let battery = assess_battery_headroom(Some(1.0), Some("eco"));
-        let plan = plan_dhw_schedule(
-            &config,
-            now,
-            Some(6.0),
-            Some(41.2),
-            Some(41.0),
-            Some(20.0),
-            Some(221.0),
-            Some("eco"),
-            battery.as_ref(),
-        )
-        .expect("eco overnight slot should still plan a charge when T1 falls below trigger");
-
-        assert!(plan.launch_now);
-        assert_eq!(plan.slot_key, "2026-04-05:overnight_battery");
-        assert_eq!(plan.battery_adequate_to_next_cosy, Some(false));
-        assert!(plan.reason.contains("hwc_mode=eco"));
-        assert!(plan.reason.contains("launch now"));
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Overnight battery DHW launches when headroom is sufficient]]
-    #[test]
-    fn dhw_scheduler_launches_overnight_when_battery_can_bridge() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 1, 0, 0).unwrap();
-        let battery = assess_battery_headroom(Some(3.2), Some("normal"));
-        let plan = plan_dhw_schedule(
-            &config,
-            now,
-            Some(6.0),
-            Some(40.6),
-            Some(41.0),
-            Some(20.0),
-            Some(221.0),
-            Some("normal"),
-            battery.as_ref(),
-        )
-        .expect("plan should exist when charge is needed");
-
-        assert!(plan.launch_now);
-        assert_eq!(plan.battery_adequate_to_next_cosy, Some(true));
-        assert_eq!(plan.slot_key, "2026-04-05:overnight_battery");
-        assert!(plan.reason.contains("launch now"));
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Cold nights override overnight battery gating for DHW]]
-    #[test]
-    fn dhw_scheduler_launches_overnight_on_cold_night_even_without_battery_headroom() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 1, 0, 0).unwrap();
-        let battery = assess_battery_headroom(Some(1.0), Some("normal"));
-        let plan = plan_dhw_schedule(
-            &config,
-            now,
-            Some(1.5),
-            Some(40.6),
-            Some(41.0),
-            Some(20.0),
-            Some(221.0),
-            Some("normal"),
-            battery.as_ref(),
-        )
-        .expect("cold overnight slots should launch even when the battery gate is false");
-
-        assert!(plan.launch_now);
-        assert_eq!(plan.battery_adequate_to_next_cosy, Some(false));
-        assert_eq!(plan.slot_key, "2026-04-05:overnight_battery");
-        assert!(plan.reason.contains("outside=1.5°C"));
-        assert!(plan.reason.contains("launch now"));
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Large overnight T1 deficits override battery gating for DHW]]
-    #[test]
-    fn dhw_scheduler_launches_overnight_when_predicted_t1_deficit_is_large() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 1, 0, 0).unwrap();
-        let battery = assess_battery_headroom(Some(1.0), Some("normal"));
-        let plan = plan_dhw_schedule(
-            &config,
-            now,
-            Some(6.0),
-            Some(39.8),
-            Some(41.0),
-            Some(20.0),
-            Some(221.0),
-            Some("normal"),
-            battery.as_ref(),
-        )
-        .expect("large predicted T1 deficits should launch even when the battery gate is false");
-
-        assert!(plan.launch_now);
-        assert_eq!(plan.battery_adequate_to_next_cosy, Some(false));
-        assert_eq!(plan.slot_key, "2026-04-05:overnight_battery");
-        assert!(plan.reason.contains("predicted_T1@07:00=38.4°C"));
-        assert!(plan.reason.contains("launch now"));
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Low remaining litres triggers DHW even when T1 looks safe]]
-    #[test]
-    fn dhw_scheduler_uses_remaining_litres_budget() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 13, 30, 0).unwrap();
-        let plan = plan_dhw_schedule(
-            &config,
-            now,
-            Some(10.0),
-            Some(43.0),
-            Some(44.0),
-            Some(50.0),
-            Some(221.0),
-            Some("normal"),
-            None,
-        )
-        .expect("low remaining litres should trigger a DHW plan");
-
-        assert!(plan.launch_now);
-        assert_eq!(plan.slot_key, "2026-04-05:afternoon_fallback");
-        assert!(plan.reason.contains("remaining=50L"));
-        assert!(plan.reason.contains("slot_budget=72L"));
-        assert!(plan.reason.contains("volume_needs_charge=true"));
     }
 
     // @lat: [[tests#Adaptive heating controller#Latest DHW volume row is authoritative]]
@@ -3428,102 +3542,6 @@ mod tests {
             query_latest_dhw_remaining_pg(&mut pg, cutoff).unwrap(),
             None
         );
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Unknown remaining litres never trigger volume charging]]
-    #[test]
-    fn dhw_scheduler_unknown_volume_preserves_temperature_checks() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 13, 30, 0).unwrap();
-        for remaining in [
-            None,
-            Some(-1.0),
-            Some(f64::NAN),
-            Some(f64::INFINITY),
-            Some(f64::NEG_INFINITY),
-        ] {
-            assert!(plan_dhw_schedule(
-                &config,
-                now,
-                Some(10.0),
-                Some(50.0),
-                Some(50.0),
-                remaining,
-                Some(221.0),
-                Some("normal"),
-                None
-            )
-            .is_none());
-            assert!(
-                plan_dhw_schedule(
-                    &config,
-                    now,
-                    Some(10.0),
-                    Some(30.0),
-                    Some(50.0),
-                    remaining,
-                    Some(221.0),
-                    Some("normal"),
-                    None
-                )
-                .unwrap()
-                .launch_now
-            );
-            assert!(
-                plan_dhw_schedule(
-                    &config,
-                    now,
-                    Some(10.0),
-                    Some(50.0),
-                    Some(30.0),
-                    remaining,
-                    Some(221.0),
-                    Some("normal"),
-                    None
-                )
-                .unwrap()
-                .launch_now
-            );
-        }
-        assert!(
-            plan_dhw_schedule(
-                &config,
-                now,
-                Some(10.0),
-                Some(50.0),
-                Some(50.0),
-                Some(0.0),
-                None,
-                Some("normal"),
-                None
-            )
-            .unwrap()
-            .launch_now
-        );
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Recommended full litres caps optimistic remaining estimate]]
-    #[test]
-    fn dhw_scheduler_caps_remaining_litres_by_recommended_capacity() {
-        let config = test_config();
-        let now = Local.with_ymd_and_hms(2026, 4, 5, 4, 30, 0).unwrap();
-        let plan = plan_dhw_schedule(
-            &config,
-            now,
-            Some(8.0),
-            Some(42.0),
-            Some(43.0),
-            Some(150.0),
-            Some(80.0),
-            Some("normal"),
-            None,
-        )
-        .expect("recommended full litres should cap an optimistic remaining estimate");
-
-        assert!(plan.launch_now);
-        assert!(plan.reason.contains("remaining=80L"));
-        assert!(plan.reason.contains("recommended_full=80L"));
-        assert!(plan.reason.contains("slot_budget=89L"));
     }
 
     // ----- Phase 1 coverage: pure helpers with zero prior coverage -----
@@ -3619,22 +3637,6 @@ mod tests {
         assert_eq!(estimate_dhw_event_kwh(None), DHW_NORMAL_ELEC_KWH);
     }
 
-    // @lat: [[tests#Controller tariff and timer helpers#T1 prediction wraps across midnight]]
-    // Strengthened: also verify the decay rate direction.
-    #[test]
-    fn predict_t1_decay_direction_and_wrap() {
-        let now = NaiveTime::from_hms_opt(23, 0, 0).unwrap();
-        let target = NaiveTime::from_hms_opt(7, 0, 0).unwrap();
-        let t1 = predict_t1_at_time(50.0, now, target);
-        // 8 hours of decay
-        let expected = 50.0 - 8.0 * DHW_T1_DECAY_C_PER_H;
-        assert!(
-            (t1 - expected).abs() < 0.01,
-            "decay should be {expected}, got {t1}"
-        );
-        assert!(t1 < 50.0, "T1 should decrease over time");
-    }
-
     // @lat: [[tests#Adaptive heating controller#parse_f64 handles success error and non-numeric]]
     #[test]
     fn parse_f64_handles_success_error_and_non_numeric() {
@@ -3687,18 +3689,6 @@ mod tests {
         assert!(!within_window(noon, &bad));
     }
 
-    // @lat: [[tests#Adaptive heating controller#weekday_name covers all seven days]]
-    #[test]
-    fn weekday_name_covers_all_days() {
-        assert_eq!(weekday_name(Weekday::Mon), "Monday");
-        assert_eq!(weekday_name(Weekday::Tue), "Tuesday");
-        assert_eq!(weekday_name(Weekday::Wed), "Wednesday");
-        assert_eq!(weekday_name(Weekday::Thu), "Thursday");
-        assert_eq!(weekday_name(Weekday::Fri), "Friday");
-        assert_eq!(weekday_name(Weekday::Sat), "Saturday");
-        assert_eq!(weekday_name(Weekday::Sun), "Sunday");
-    }
-
     // @lat: [[tests#Adaptive heating controller#sorted_cosy_windows returns windows in time order]]
     #[test]
     fn sorted_cosy_windows_returns_time_order() {
@@ -3718,34 +3708,6 @@ mod tests {
         assert_eq!(sorted[1].start, "13:00");
     }
 
-    // @lat: [[tests#Adaptive heating controller#morning_dhw_windows_enabled excludes waking-end window]]
-    #[test]
-    fn morning_dhw_windows_excludes_waking_end() {
-        let mut config = test_config();
-        // waking_start defaults to 07:00 — window ending at 07:00 should be excluded
-        config.dhw.cosy_windows = vec![
-            TimeWindow {
-                start: "04:00".to_string(),
-                end: "07:00".to_string(),
-            },
-            TimeWindow {
-                start: "13:00".to_string(),
-                end: "16:00".to_string(),
-            },
-        ];
-        let enabled = morning_dhw_windows_enabled(&config);
-        assert_eq!(enabled.len(), 1);
-        assert_eq!(enabled[0].start, "13:00");
-
-        // Window not ending at waking → kept
-        config.dhw.cosy_windows = vec![TimeWindow {
-            start: "04:00".to_string(),
-            end: "08:00".to_string(),
-        }];
-        let enabled = morning_dhw_windows_enabled(&config);
-        assert_eq!(enabled.len(), 1);
-    }
-
     // @lat: [[tests#Adaptive heating controller#Forecast cache fetches requested hour from API response]]
     #[test]
     fn forecast_cache_fetches_requested_hour_from_api_response() {
@@ -3757,34 +3719,36 @@ mod tests {
         let client = Client::builder().build().expect("forecast client");
         let cache = Arc::new(Mutex::new(None));
 
-        let forecast = get_forecast_for_hour(&client, &config, &cache, 5)
+        let forecast = get_forecast_for_hour(&client, &config, &cache, forecast_time(5))
             .expect("matching forecast hour should be returned from fetched cache");
 
-        assert_eq!(forecast.hour, 5);
+        assert_eq!(forecast.time, "2026-04-05T05:00");
         assert_eq!(forecast.temperature_c, 7.0);
         assert_eq!(forecast.humidity_pct, 79.0);
         assert_eq!(forecast.direct_radiation_w_m2, 120.0);
         assert_eq!(cache.lock().unwrap().as_ref().unwrap().hours.len(), 2);
     }
 
-    // @lat: [[tests#Adaptive heating controller#Forecast refresh failure keeps stale cache]]
     #[test]
-    fn forecast_refresh_failure_keeps_stale_cache() {
+    fn forecast_refresh_failure_does_not_use_stale_cache_or_same_hour_yesterday() {
         let mut config = test_config();
-        config.model.forecast_cache_secs = 0;
-        config.model.forecast_url = "http://127.0.0.1:1/unreachable".to_string();
-        let client = Client::builder().build().expect("forecast client");
+        config.model.forecast_cache_secs = 60;
+        config.model.forecast_url = serve_json_once("{}");
+        let client = Client::builder().no_proxy().build().unwrap();
         let cache = Arc::new(Mutex::new(Some(ForecastCache {
-            hours: vec![sample_forecast_hour(4, 6.5)],
+            hours: vec![ForecastHour {
+                time: "2026-04-05T04:00".into(),
+                temperature_c: 6.5,
+                humidity_pct: 80.0,
+                direct_radiation_w_m2: 0.0,
+            }],
             fetched_at: Instant::now() - Duration::from_secs(120),
         })));
-
-        let forecast = get_forecast_for_hour(&client, &config, &cache, 4)
-            .expect("stale cached hour should survive refresh failure");
-
-        assert_eq!(forecast.hour, 4);
-        assert_eq!(forecast.temperature_c, 6.5);
-        assert_eq!(cache.lock().unwrap().as_ref().unwrap().hours.len(), 1);
+        assert!(get_forecast_for_hour(&client, &config, &cache, forecast_time(4)).is_none());
+        cache.lock().unwrap().as_mut().unwrap().fetched_at = Instant::now();
+        config.model.forecast_url = serve_json_once("{}");
+        let tomorrow = forecast_time(4) + chrono::TimeDelta::days(1);
+        assert!(get_forecast_for_hour(&client, &config, &cache, tomorrow).is_none());
     }
 
     // @lat: [[tests#Adaptive heating controller#Forecast branch uses forecast temperature and solar]]
@@ -3793,14 +3757,12 @@ mod tests {
         let config = test_config();
         let forecast_no_sun = ForecastHour {
             time: "2025-01-15T10:00".to_string(),
-            hour: 10,
             temperature_c: 2.0,
             humidity_pct: 80.0,
             direct_radiation_w_m2: 0.0,
         };
         let forecast_sunny = ForecastHour {
             time: "2025-01-15T10:00".to_string(),
-            hour: 10,
             temperature_c: 2.0,
             humidity_pct: 80.0,
             direct_radiation_w_m2: 200.0,
@@ -3879,72 +3841,6 @@ mod tests {
         assert!(config.model.target_leather_c > 18.0 && config.model.target_leather_c < 25.0);
         assert!(config.model.setpoint_c > 15.0 && config.model.setpoint_c < 25.0);
         assert!(config.model.default_delta_t_c > 0.0);
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Activating from monitor-only clears DHW timer dedup state]]
-    #[test]
-    fn activating_from_monitor_only_clears_dhw_timer_dedup_state() {
-        let state = test_service_state(Mode::MonitorOnly);
-        {
-            let mut runtime = state.runtime.lock().unwrap();
-            runtime.last_dhw_timer_weekday = Some("Monday".to_string());
-            runtime.last_dhw_timer_morning_enabled = Some(true);
-        }
-
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(set_mode(
-            &state,
-            Mode::Occupied,
-            None,
-            "resume from monitor-only",
-        ))
-        .expect("set active mode");
-
-        let runtime = state.runtime.lock().unwrap();
-        assert_eq!(runtime.mode, Mode::Occupied);
-        assert_eq!(runtime.last_reason, "resume from monitor-only");
-        assert_eq!(
-            runtime.last_dhw_timer_weekday, None,
-            "activating from monitor-only must clear remembered timer weekday"
-        );
-        assert_eq!(
-            runtime.last_dhw_timer_morning_enabled, None,
-            "activating from monitor-only must clear remembered morning-enabled flag"
-        );
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Active-to-active mode changes keep DHW timer dedup state]]
-    #[test]
-    fn active_to_active_mode_change_keeps_dhw_timer_dedup_state() {
-        let state = test_service_state(Mode::Occupied);
-        {
-            let mut runtime = state.runtime.lock().unwrap();
-            runtime.last_dhw_timer_weekday = Some("Tuesday".to_string());
-            runtime.last_dhw_timer_morning_enabled = Some(false);
-        }
-
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(set_mode(
-            &state,
-            Mode::ShortAbsence,
-            None,
-            "occupied to short absence",
-        ))
-        .expect("set active mode");
-
-        let runtime = state.runtime.lock().unwrap();
-        assert_eq!(runtime.mode, Mode::ShortAbsence);
-        assert_eq!(runtime.last_reason, "occupied to short absence");
-        assert_eq!(
-            runtime.last_dhw_timer_weekday.as_deref(),
-            Some("Tuesday"),
-            "active-to-active changes must preserve timer dedup weekday"
-        );
-        assert_eq!(
-            runtime.last_dhw_timer_morning_enabled,
-            Some(false),
-            "active-to-active changes must preserve timer dedup flag"
-        );
     }
 
     // ── Write-contract tests (migration regression) ────────────────────────
@@ -4326,24 +4222,33 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Commands::Run);
     let mut config = load_config(&cli.config)?;
-
-    if matches!(command, Commands::Run | Commands::Status { .. }) {
-        let conninfo = resolve_postgres_conninfo(&config)?;
-        info!(
-            conninfo_env = %config.postgres.conninfo_env,
-            "controller PostgreSQL conninfo resolved"
-        );
-        drop(conninfo);
-    }
+    let _writer = if matches!(command, Commands::Status { .. }) {
+        None
+    } else {
+        validate_baseline(&config)?;
+        Some(lock_controller(&config)?)
+    };
 
     match command {
-        Commands::RestoreBaseline => {
-            for line in restore_baseline(&config)? {
-                println!("{line}");
+        Commands::RestoreBaseline | Commands::RecoverBaseline => {
+            let mut state = load_runtime_state(&config.state_file)?;
+            let results = if matches!(command, Commands::RestoreBaseline) {
+                handback(&config, &mut state, Mode::Disabled, "CLI heating handback")?
+            } else {
+                recover_if_needed(&config, &mut state, "post-exit heating recovery")?
+            };
+            if !results.is_empty() {
+                for line in results {
+                    println!("{line}");
+                }
+                if let Some(verified_at) = state.verified_at {
+                    println!("heating_baseline_verified_at={verified_at}");
+                }
             }
             return Ok(());
         }
         Commands::Status { human } => {
+            resolve_postgres_conninfo(&config)?;
             let state = load_runtime_state(&config.state_file)?;
             let config_clone = config.clone();
             let snapshot = std::thread::spawn(move || build_status_snapshot(&config_clone, state))
@@ -4354,6 +4259,12 @@ async fn main() -> Result<()> {
                 println!("-----------------------");
                 println!("mode: {:?}", snapshot.runtime.mode);
                 println!("last_reason: {}", snapshot.runtime.last_reason);
+                let status = StatusResponse::from(&snapshot.runtime);
+                println!("write_scope: {}", status.write_scope);
+                println!("handback_pending: {}", status.handback_pending);
+                if let Some(at) = status.verified_at {
+                    println!("verified_at: {at}");
+                }
                 if let Some(v) = snapshot.heating.current_curve {
                     println!("current_curve: {:.2}", v);
                 }
@@ -4415,6 +4326,25 @@ async fn main() -> Result<()> {
         Commands::Run => {}
     }
 
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut initial = load_runtime_state(&config.state_file)?;
+    match recover_if_needed(
+        &config,
+        &mut initial,
+        "startup recovery; explicit activation required",
+    ) {
+        Ok(results) => {
+            for result in results {
+                info!("startup: {result}");
+            }
+        }
+        Err(error) => error!("startup is passive; recovery pending: {error:#}"),
+    }
+
+    validate_control_config(&config)?;
+    resolve_postgres_conninfo(&config)?;
+
     // Validate thermal solver is working (geometry loads OK)
     match heatpump_analysis::thermal::bisect_mwt_for_room("leather", 20.5, 5.0, 0.0, 0.0) {
         Ok(Some(mwt)) => info!(
@@ -4427,10 +4357,13 @@ async fn main() -> Result<()> {
 
     // Load tariff window structure from Octopus API (cached; refreshed when >12 h old).
     // Replaces the TOML fallback cosy_windows with account-derived times.
-    match CachedTariffWindows::load_or_fetch(
-        &config.tariff_cache_path,
-        Duration::from_secs(12 * 3600),
-    ) {
+    let tariff_path = config.tariff_cache_path.clone();
+    let tariff_windows = tokio::task::spawn_blocking(move || {
+        CachedTariffWindows::load_or_fetch(&tariff_path, Duration::from_secs(12 * 3600))
+    })
+    .await
+    .context("join tariff window lookup")?;
+    match tariff_windows {
         Ok(windows) => {
             info!(
                 "tariff windows: {} Cosy, {} peak from {} (fetched {})",
@@ -4464,18 +4397,12 @@ async fn main() -> Result<()> {
     ensure_parent(&config.state_file)?;
     ensure_parent(&config.jsonl_log_file)?;
 
-    let runtime = Arc::new(Mutex::new(load_runtime_state(&config.state_file)?));
-    let forecast_cache: Arc<Mutex<Option<ForecastCache>>> = Arc::new(Mutex::new(None));
-
-    let service_state = ServiceState {
+    let service = ServiceState {
         config: config.clone(),
-        runtime: runtime.clone(),
+        runtime: Arc::new(Mutex::new(initial)),
+        stopping: Arc::new(AtomicBool::new(false)),
+        ready_at: Instant::now() + Duration::from_secs(config.startup_grace_seconds),
     };
-
-    let loop_config = config.clone();
-    let loop_runtime = runtime.clone();
-    let loop_forecast = forecast_cache.clone();
-    std::thread::spawn(move || control_loop(loop_config, loop_runtime, loop_forecast));
 
     let app = axum::Router::new()
         .route("/status", get(api_status))
@@ -4485,7 +4412,7 @@ async fn main() -> Result<()> {
         .route("/mode/disabled", post(api_mode_disabled))
         .route("/mode/monitor-only", post(api_mode_monitor_only))
         .route("/kill", post(api_kill))
-        .with_state(service_state);
+        .with_state(service.clone());
 
     let listener = tokio::net::TcpListener::bind(&config.http_bind).await?;
     info!(
@@ -4493,15 +4420,36 @@ async fn main() -> Result<()> {
         config.http_bind
     );
 
-    let shutdown_config = config.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            warn!("ctrl-c received, restoring baseline");
-            let _ = restore_baseline(&shutdown_config);
-            std::process::exit(0);
-        }
+    let loop_state = service.clone();
+    let (worker_live, worker_exited) = tokio::sync::oneshot::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let _worker_live = worker_live; // Dropped on exit, including panic.
+        control_loop(loop_state);
     });
+    let served: Result<()> = tokio::select! {
+        result = async { axum::serve(listener, app).await } => result.context("serve controller API"),
+        _ = term.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+        _ = worker_exited => Err(anyhow!("controller loop stopped unexpectedly")),
+    };
+    // Close admission first. Any in-flight write holds the runtime mutex and
+    // must complete before shutdown's verified handback takes that same lock.
+    service.stopping.store(true, Ordering::Release);
+    worker.thread().unpark();
+    tokio::task::spawn_blocking(move || {
+        // Even a panic during a write must run the shutdown recovery path.
+        let mut state = service
+            .runtime
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for result in recover_if_needed(&service.config, &mut state, "service shutdown")? {
+            info!("shutdown: {result}");
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("join shutdown handback")??;
+    served?;
 
-    axum::serve(listener, app).await?;
     Ok(())
 }
