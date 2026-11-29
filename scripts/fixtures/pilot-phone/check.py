@@ -108,6 +108,16 @@ start = len(events())
 action("start-trial")
 verified_before_open(events()[start:], "adaptive")
 
+# The real loop must see the synthetic plant and log a usable model decision;
+# activation readbacks alone do not exercise actual adaptive flow control.
+for _ in range(20):
+    if sql("SELECT count(*) FROM adaptive_heating_mvp WHERE mode NOT IN ('disabled','monitoronly') "
+           "AND model_required_flow IS NOT NULL AND leather_temp_c IS NOT NULL") != "0":
+        break
+    time.sleep(1)
+else:
+    raise AssertionError("no observed adaptive model decision before hand-back")
+
 start = len(events())
 action("handback")
 verified_before_open(events()[start:], "vaillant")

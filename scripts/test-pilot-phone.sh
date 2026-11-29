@@ -42,6 +42,8 @@ sql < "$root/deploy/pilot-trial/install.sql"
 sql < "$fixture/seed.sql"
 
 sed -e 's|/home/jack/.local/state/adaptive-heating-mvp/|/tmp/|g' \
+    -e 's/^sample_every_seconds = .*/sample_every_seconds = 2/' \
+    -e 's/^control_every_seconds = .*/control_every_seconds = 20/' \
     -e 's/^startup_grace_seconds = .*/startup_grace_seconds = 0/' \
     -e 's|^forecast_url = .*|forecast_url = "http://127.0.0.1:9/"|' \
     "$root/model/adaptive-heating-mvp.toml" > "$tmp/controller.toml"
