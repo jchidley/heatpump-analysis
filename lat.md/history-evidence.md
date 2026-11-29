@@ -45,6 +45,14 @@ For one nominated event at native detail, use `dhw-drilldown` instead of widenin
 
 When the review uses the default rolling window, it can also include day-rounded `dhw_sessions` context. Exact `since`/`until` windows omit that extra summary because it could pull evidence from outside the requested window.
 
+## Production Heating Trial
+
+The standalone `scripts/pilot-trial.sh` CLI records one trial with verified Vaillant/adaptive periods and timestamped Aldora cold observations. It does not change control or require a Rust rebuild.
+
+Reports compare the periods in PostgreSQL, using MID electricity, DHW flow evidence, Leather day/night samples, outside temperature, and decision-log coverage. Unverified gaps are not attributed, and the first 24 elapsed hours of each period are shown separately for carryover. Feedback and telemetry never establish occupancy, controller ownership, or a causal effect on their own.
+
+See the [pilot trial operator runbook](../deploy/pilot-trial/OPERATIONS.md) for commands, evidence rules, and disposable TimescaleDB verification.
+
 ## Boundaries
 
 Historical review is for retrospective evidence, not live control decisions.

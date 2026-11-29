@@ -1,0 +1,76 @@
+# Heating trial operator runbook
+
+Use this ledger to compare periods of verified **Vaillant/VRC 700** and **adaptive** control for this installation. The commands do not hand over control, start or stop services, restore settings, write telemetry, or require a Rust rebuild. Perform and verify any separately authorised handover before recording it. No trial dates are seeded.
+
+## Install and start
+
+On the target with the checkout containing this directory and `scripts/pilot-trial.sh`, run from its root:
+
+```bash
+bash scripts/pilot-trial.sh install
+read -r -p 'Verified Vaillant start (ISO timestamp with offset): ' VERIFIED_FROM
+read -r -p 'Verification evidence (no personal details): ' EVIDENCE
+bash scripts/pilot-trial.sh start vaillant "$VERIFIED_FROM" "$EVIDENCE"
+bash scripts/pilot-trial.sh latest
+bash scripts/pilot-trial.sh report
+```
+
+By default this uses `docker exec -i timescaledb psql -U energy -d energy` on the Docker host. For a configured local `psql`, set `TIMESCALEDB_CONNINFO` to a libpq connection string before running the same commands (for example `export TIMESCALEDB_CONNINFO='service=energy'` with a configured service and passfile). The connection needs schema creation rights for installation and write access to the ledger for start/close/open/feedback; report/latest need schema USAGE and SELECT on the queried views and tables. Use the deployment's existing access provisioning; the installer does not create roles, alter telemetry, or grant access to observers.
+
+To start with adaptive instead, replace `start vaillant` with `start adaptive` **only** if verified adaptive ownership begins the trial. Enter the actual verification time, not a planned time, the time you type the command, or the latest telemetry timestamp. Timestamps require an offset, e.g. `2024-10-27T01:00:00+01:00` equals `2024-10-27T00:00:00Z`. Output timestamps are UTC.
+
+## Record handovers and cold reports
+
+1. Verify Vaillant ownership from the approved baseline/settings readback and the absence of adaptive writes; verify adaptive ownership from controller status and expected actuator readback. A decision row alone proves neither. Record the check and, if available, a reference to the corroborating evidence in a single-line note.
+2. Close the current period at the **exclusive end of verified attribution**. If the takeover time is uncertain, close on the conservative side at the last defensible boundary; leave the uncertain interval unverified. Open the next period only once its mode and start are verified. If verification never arrives, leave the ledger closed. An exact, verified transition can use the same instant for both boundaries.
+3. Use the actual observation time for Aldora feedback. Record only an actual cold report. Do not include identity, occupancy assumptions, or medical information. A sensor reading or an absence of reports is not an observation of comfort.
+
+```bash
+read -r -p 'Exclusive end of prior verified period: ' VERIFIED_UNTIL
+read -r -p 'Prior mode end evidence: ' EVIDENCE
+bash scripts/pilot-trial.sh close "$VERIFIED_UNTIL" "$EVIDENCE"
+
+# After verifying that adaptive has taken over:
+read -r -p 'Verified adaptive start: ' VERIFIED_FROM
+read -r -p 'Adaptive readback evidence: ' EVIDENCE
+bash scripts/pilot-trial.sh open adaptive "$VERIFIED_FROM" "$EVIDENCE"
+
+read -r -p 'Stable observation ID: ' OBSERVATION_ID
+read -r -p 'When the cold was observed: ' OBSERVED_AT
+bash scripts/pilot-trial.sh feedback "$OBSERVATION_ID" "$OBSERVED_AT" 'Felt cold'
+```
+
+For verified fallback, close and then open `vaillant`. Repeating the same operation with the same instant/evidence (or the same observation ID and contents) is a no-op, even after later handovers. Conflicting retries fail; the CLI has no overwrite, deletion, or backfill-by-guessing command. While a verified period remains open, it is attributed through the query cutoff; close promptly when verification no longer applies.
+
+## Query and interpret
+
+```bash
+bash scripts/pilot-trial.sh latest
+bash scripts/pilot-trial.sh report
+# Optional exact windows, using already-set verified timestamp strings:
+bash scripts/pilot-trial.sh latest "$AS_OF"
+bash scripts/pilot-trial.sh report "$FROM" "$UNTIL"
+```
+
+`report` recomputes evidence for each recorded period and phase without merging repeated periods of the same mode. The optional window is `[FROM, UNTIL)`, clipped to now. `latest AT` shows period attribution and telemetry at or before `AT`. Historical queries use the ledger as known **now**, not a reconstruction of what the operator had already logged at that time. Unverified handover gaps are shown but never scored; feedback in gaps or before the first period remains visible without a verified mode. The PostgreSQL views `pilot_trial.timeline`, `pilot_trial.comparison_windows`, and `pilot_trial.feedback_attribution` can also be queried directly.
+
+| Evidence | Meaning and limits |
+|---|---|
+| Carryover | First 24 **elapsed** hours after every verified start, including the first period. Reported separately, not a claim that the building has equilibrated after 24 h. |
+| Controller | `adaptive_heating_mvp` decision count, last timestamp, and longest silence including window edges. No adaptive rows is missing decision evidence, not a service diagnosis. Rows in Vaillant need review; even recent rows do not prove actuation. |
+| Energy | Whole heat-pump MID counter `heatpump."electric_Energy"` in cumulative kWh, including DHW and standby. Only nonnegative adjacent deltas no more than 60 seconds apart, with both endpoints inside the comparison slice, contribute. Counter drops, invalid samples, and long gaps break coverage; no reset repair, interpolation, or space-heating subtraction. An observed zero with coverage differs from a missing result. Compare duration and meter coverage before interpreting totals. |
+| Weather and DHW | `ebusd_poll.OutsideTemp` mean of observed minute means, and number of valid `BuildingCircuitFlow` minutes with any sample above 900 L/h. This is a charge-flow proxy, not exact runtime, water use, or DHW electricity. No flow samples means unknown, not zero charge minutes. |
+| Leather | `emonth.temperature` minute means. London clock day is `[07:00, 23:00)` with 20–21°C band; night uses the 20°C floor. Shows sampled/missing slots and below/above-band counts among observed slots only. Slot counts include partial edge slots and handle London DST. They are not durations or occupancy estimates. |
+| Aldora | `zigbee` device `aldora_temp_humid` gives observed sensor context only. Feedback includes the latest valid room reading no more than 30 minutes **before or at** observation time, if any. No feedback does not mean comfort. |
+
+Temperature summaries use finite readings in broad plausibility bounds (rooms 0–50°C, outside −50–60°C); flow uses 0–3000 L/h. Compare like weather and time-of-day with adequate source coverage and review DHW and carryover before drawing conclusions. This is an observational trial, not a weather-normalised savings estimate, automated safety gate, or causal claim.
+
+## Disposable verification
+
+```bash
+bash scripts/test-pilot-trial.sh
+# Or use the local Podman runtime:
+CONTAINER_RUNTIME=podman bash scripts/test-pilot-trial.sh
+```
+
+The test creates an isolated TimescaleDB container, fixtures for the existing hypertables, and a disposable `pilot_trial` schema. It tests the Docker and configured-psql CLI paths without targeting any existing database, publishes no ports, and cleans up its container and test data.
