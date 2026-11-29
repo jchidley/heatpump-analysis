@@ -1117,9 +1117,34 @@ fn heating_status(status: Option<&str>) -> bool {
     )
 }
 
+fn plausible_outdoors(v: f64) -> bool {
+    (-35.0..=45.0).contains(&v) && (v == 0.0 || v.abs() >= f64::from(f32::MIN_POSITIVE))
+}
+
 fn outside_temperature(config: &Config) -> Option<f64> {
-    parse_f64(ebusd_read(config, "700", "DisplayedOutsideTemp"))
-        .filter(|v| (-35.0..=45.0).contains(v))
+    parse_f64(ebusd_read(config, "700", "DisplayedOutsideTemp")).filter(|v| plausible_outdoors(*v))
+}
+
+fn control_status(config: &Config) -> Result<String> {
+    let status = ebusd_read(config, "hmu", "RunDataStatuscode")?;
+    if !heating_status(Some(&status)) {
+        return Ok(status); // known busy or unrecognised: never authorises heating
+    }
+    // On 29 Nov the pump entered DHW minutes before compressor status did.
+    let reply = ebusd_read(config, "hmu", "Status01")?;
+    let fields: Vec<_> = reply.split(';').map(str::trim).collect();
+    ensure!(
+        fields.len() == 6
+            && fields[..5]
+                .iter()
+                .all(|v| *v == "-" || v.parse::<f64>().is_ok_and(f64::is_finite)),
+        "invalid pump status: {reply:?}"
+    );
+    match fields[5] {
+        "hwc" => Ok("Warm_Water_pump_active".into()),
+        "off" | "on" | "overrun" => Ok(status),
+        _ => anyhow::bail!("unknown pump state: {reply:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,7 +1781,7 @@ impl HeatingSample {
         let curve =
             parse_f64(ebusd_read(config, "700", "Hc1HeatCurve")).filter(|v| valid_curve(*v));
         // Read this last so a change into DHW/defrost is less likely to race a write.
-        let status = ebusd_read(config, "hmu", "RunDataStatuscode").ok();
+        let status = control_status(config).ok();
         Self {
             status,
             outside,
@@ -2053,13 +2078,13 @@ fn run_outer_cycle(
             if let Err(error) = result {
                 let reason = format!("outer control suspended: {error:#}");
                 error!("{reason}; Leather query: {:?}", leather.as_ref().err());
-                entry.action = "safety_handback".into();
-                entry.reason = reason.clone();
+                // Bad telemetry is not authority to write a baseline or change
+                // period. Hold until a new verified cycle or manual hand-back.
+                state.clear_target();
+                state.last_reason = reason.clone();
+                entry.action = "hold_unverified".into();
+                entry.reason = reason;
                 entry.target_flow_c = None;
-                match handback(config, &mut state, Mode::Disabled, &reason) {
-                    Ok(results) => entry.write_results.extend(results),
-                    Err(error) => entry.reason.push_str(&format!("; {error:#}")),
-                }
             }
         }
         entry
@@ -2115,7 +2140,7 @@ fn run_inner_cycle(service: &ServiceState) -> Result<()> {
     let curve = parse_f64(ebusd_read(config, "700", "Hc1HeatCurve")).filter(|v| valid_curve(*v));
     let outside = outside_temperature(config);
     let zone = Setting::Zone(ZoneMode::Night).verify(config);
-    let status = ebusd_read(config, "hmu", "RunDataStatuscode").ok();
+    let status = control_status(config).ok();
     if zone.is_err()
         || !heating_status(status.as_deref())
         || !outside.is_some_and(|v| v <= 17.0)
@@ -2161,7 +2186,8 @@ fn run_inner_cycle(service: &ServiceState) -> Result<()> {
         Err(error) => {
             let reason = format!("inner control suspended: {error:#}");
             error!("{reason}");
-            handback(config, &mut state, Mode::Disabled, &reason)?;
+            state.clear_target();
+            state.last_reason = reason;
         }
     }
     Ok(())
@@ -2500,7 +2526,7 @@ fn set_mode(
         "activation requires VRC 700 Z1NightTemp={}°C",
         config.model.setpoint_c
     );
-    let status = ebusd_read(config, "hmu", "RunDataStatuscode")?;
+    let status = control_status(config)?;
     ensure!(
         heating_status(Some(&status)),
         "heat pump is busy or status is unknown: {status:?}"
@@ -2975,11 +3001,36 @@ mod tests {
             assert!(!heating_status(status));
         }
         assert!(heating_status(Some("Heating_Compressor_active")));
+        assert!(plausible_outdoors(0.0) && plausible_outdoors(-0.5));
+        assert!(!plausible_outdoors(2.15352e-41) && !plausible_outdoors(-5e-39));
         assert!(parse_f64(Ok("NaN".into())).is_none());
         let mut config = test_config();
         assert!(validate_control_config(&config).is_ok());
         config.model.inner_loop_max_step = -1.0;
         assert!(validate_control_config(&config).is_err());
+    }
+
+    #[test]
+    fn dhw_pump_precedes_compressor_and_blocks_heating() {
+        let (service, peer) = script_service(
+            Mode::Occupied,
+            vec![
+                (
+                    "read -f -c hmu RunDataStatuscode",
+                    "Heating_Compressor_active",
+                ),
+                ("read -f -c hmu Status01", "31;28;-;-;-;hwc"),
+                (
+                    "read -f -c hmu RunDataStatuscode",
+                    "Heating_Compressor_active",
+                ),
+                ("read -f -c hmu Status01", "ERR: read timeout"),
+            ],
+        );
+        let status = control_status(&service.config).unwrap();
+        assert!(!heating_status(Some(&status)) && status.contains("Warm_Water"));
+        assert!(control_status(&service.config).is_err());
+        peer.join().unwrap();
     }
 
     #[test]
@@ -3120,6 +3171,7 @@ mod tests {
                 "read -f -c hmu RunDataStatuscode",
                 "Heating_Compressor_active",
             ),
+            ("read -f -c hmu Status01", "32;28;-;-;-;on"),
             ("read -f -c 700 Hc1HeatCurve", "0.55"),
             ("write -c 700 Hc1HeatCurve 0.75", "done"),
             ("read -f -c 700 Hc1HeatCurve", "0.75"),
