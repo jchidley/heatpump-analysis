@@ -4,7 +4,7 @@ V2 model-predictive controller for the Vaillant aroTHERM Plus. DHW and timer beh
 
 ## Control Objective
 
-Minimise whole heat-pump electricity while tracking 20.5°C in Leather by day (07:00–23:00 London) and a 20°C overnight floor. Record Aldora’s measured temperatures and cold feedback in both adaptive and Vaillant control periods.
+Minimise whole heat-pump electricity while tracking 20.5°C in Leather by day (07:00–23:00 London) and a 20°C overnight floor. Record Aldora room temperatures and household comfort observations in both adaptive and Vaillant control periods.
 
 Electrical kWh is the only cost function. COP is a derived intermediate, not a target — if electrical input is minimised, COP is necessarily good. Thermal energy is an output of the physics, not a goal. This principle informs overnight trajectory shape, coast/heat switching and flow-temperature selection.
 
@@ -55,7 +55,7 @@ The phone offers three explicit actions through the hub. A control period is not
 - `POST /mode/heating_trial`: start supervised space heating, and record an adaptive period only after verified takeover.
 - `POST /handback`: return heating to the Vaillant and record a control period after read-back. It is repeatable and never resumes heating. Use the explicit routes, not old mode buttons.
 - `GET /status`: applied controller mode and pending hand-back. Physical ownership and the trial ledger are distinct; do not assign an ambiguous transfer interval to either period.
-- `POST /trial/feedback`: timestamped cold feedback only. Never changes control. No feedback means no recorded complaint; no shift hours or room threshold are assumed.
+- `POST /trial/feedback`: saves a comfort observation only. Send `observation_id`, `observed_at` (RFC3339; the phone supplies device time if blank), `person` (exact Jack/Carol/Elvina/Aldora/Sterling), `room` (trimmed, 1–80 characters, no control characters), and `sensation` (`too_hot` or `too_cold`). The response echoes the saved fields and the separate `recorded_at`. Resend the same ID and contents for a retry; changed details under that ID return HTTP 409. The timestamp-only legacy shape records Aldora/`too_cold` with unknown room. Feedback never changes control. No report is not confirmation of comfort.
 
 Invalid or stale critical inputs inhibit adjustments and invalidate the one-minute target rather than ending the trial. Genuine 0°C outdoors is valid; float32 subnormal inputs are not. A positive DHW pump or compressor indication inhibits heating; unknown status cannot authorise a write. Manual overrides and service failure must remain visible in the trial evidence.
 

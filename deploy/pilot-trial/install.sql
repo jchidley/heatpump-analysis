@@ -26,8 +26,9 @@ CREATE TABLE IF NOT EXISTS pilot_trial.period (
     EXCLUDE USING gist (tstzrange(started_at, ended_at, '[)') WITH &&)
 );
 
--- Each row is an actual report of feeling cold in Aldora, not a sensor event or
--- a negative observation when there is no report. No identity/occupancy fields.
+-- Keep the original physical table and composite type for deployed callers.
+-- It now holds all observations; the historical rows retain their timestamps
+-- and notes, with a NULL room because no room was explicitly recorded.
 CREATE TABLE IF NOT EXISTS pilot_trial.aldora_cold_feedback (
     observation_id text PRIMARY KEY CHECK (observation_id ~ '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'),
     observed_at timestamptz NOT NULL CHECK (isfinite(observed_at)),
@@ -37,6 +38,23 @@ CREATE TABLE IF NOT EXISTS pilot_trial.aldora_cold_feedback (
 );
 CREATE INDEX IF NOT EXISTS aldora_cold_feedback_time_idx
     ON pilot_trial.aldora_cold_feedback (observed_at DESC, observation_id DESC);
+
+CREATE OR REPLACE FUNCTION pilot_trial.trim_feedback_room(p_room text)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+    -- Unicode White_Space, matching Rust str::trim (including NBSP).
+    SELECT btrim(p_room, U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000');
+$$;
+
+ALTER TABLE pilot_trial.aldora_cold_feedback
+    ADD COLUMN IF NOT EXISTS person text NOT NULL DEFAULT 'Aldora'
+        CHECK (person IN ('Jack', 'Carol', 'Elvina', 'Aldora', 'Sterling')),
+    ADD COLUMN IF NOT EXISTS room text
+        CHECK (room = pilot_trial.trim_feedback_room(room)
+               AND length(room) BETWEEN 1 AND 80
+               AND room !~ U&'[\0001-\001F\007F-\009F]'),
+    ADD COLUMN IF NOT EXISTS sensation text NOT NULL DEFAULT 'too_cold'
+        CHECK (sensation IN ('too_hot', 'too_cold')
+               AND (room IS NOT NULL OR (person = 'Aldora' AND sensation = 'too_cold')));
 
 -- Start creates the singleton and its first period atomically. Open requires a
 -- closed predecessor. Both serialize with close via the singleton row lock.
@@ -117,8 +135,8 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION pilot_trial.record_aldora_cold(
-    p_id text, p_observed_at timestamptz, p_note text
+CREATE OR REPLACE FUNCTION pilot_trial._record_feedback(
+    p_id text, p_observed_at timestamptz, p_person text, p_room text, p_sensation text, p_note text
 ) RETURNS pilot_trial.aldora_cold_feedback
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -126,22 +144,43 @@ DECLARE
 BEGIN
     IF p_observed_at IS NULL OR NOT isfinite(p_observed_at)
        OR p_observed_at > statement_timestamp() THEN
-        RAISE EXCEPTION 'Observation time must be at or before now';
+        RAISE EXCEPTION 'Observation time must be at or before now' USING ERRCODE = '22023';
     END IF;
     PERFORM 1 FROM pilot_trial.trial WHERE singleton;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Start the trial before recording feedback';
     END IF;
 
-    INSERT INTO pilot_trial.aldora_cold_feedback (observation_id, observed_at, note)
-    VALUES (p_id, p_observed_at, p_note)
+    INSERT INTO pilot_trial.aldora_cold_feedback (observation_id, observed_at, person, room, sensation, note)
+    VALUES (p_id, p_observed_at, p_person, p_room, p_sensation, p_note)
     ON CONFLICT (observation_id) DO NOTHING;
     SELECT * INTO STRICT prior FROM pilot_trial.aldora_cold_feedback WHERE observation_id = p_id;
-    IF (prior.observed_at, prior.note) IS DISTINCT FROM (p_observed_at, p_note) THEN
-        RAISE EXCEPTION 'Feedback ID % is already in use with different details', p_id;
+    IF (prior.observed_at, prior.person, prior.room, prior.sensation, prior.note)
+       IS DISTINCT FROM (p_observed_at, p_person, p_room, p_sensation, p_note) THEN
+        RAISE EXCEPTION 'Feedback ID is already in use with different details' USING ERRCODE = '23505';
     END IF;
     RETURN prior;
 END;
+$$;
+
+CREATE OR REPLACE FUNCTION pilot_trial.record_feedback(
+    p_id text, p_observed_at timestamptz, p_person text, p_room text, p_sensation text
+) RETURNS pilot_trial.aldora_cold_feedback
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF p_room IS NULL THEN
+        RAISE EXCEPTION 'Room is required for comfort feedback' USING ERRCODE = '23502';
+    END IF;
+    RETURN pilot_trial._record_feedback(
+        p_id, p_observed_at, p_person, pilot_trial.trim_feedback_room(p_room), p_sensation, '');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION pilot_trial.record_aldora_cold(
+    p_id text, p_observed_at timestamptz, p_note text
+) RETURNS pilot_trial.aldora_cold_feedback
+LANGUAGE sql SET search_path = pg_catalog AS $$
+    SELECT * FROM pilot_trial._record_feedback(p_id, p_observed_at, 'Aldora', NULL, 'too_cold', p_note);
 $$;
 
 -- Manual end is distinct from returning to Vaillant for another control day.
@@ -194,7 +233,8 @@ SELECT f.observation_id, f.observed_at, f.recorded_at, f.note,
             WHEN p.mode IS NULL THEN 'unassigned'
             WHEN f.observed_at < p.carryover_until THEN 'carryover'
             ELSE 'post_carryover' END AS phase,
-       CASE WHEN p.mode IN ('vaillant', 'adaptive') THEN p.from_at END AS period_start
+       CASE WHEN p.mode IN ('vaillant', 'adaptive') THEN p.from_at END AS period_start,
+       f.person, f.room, f.sensation
 FROM pilot_trial.aldora_cold_feedback f
 LEFT JOIN pilot_trial.timeline p
   ON tstzrange(p.from_at, p.until_at, '[)') @> f.observed_at;

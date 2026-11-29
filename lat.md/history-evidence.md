@@ -47,7 +47,7 @@ When the review uses the default rolling window, it can also include day-rounded
 
 ## Production Heating Trial
 
-The standalone `scripts/pilot-trial.sh` CLI records one trial with verified Vaillant/adaptive periods and timestamped Aldora cold observations. It does not change control or require a Rust rebuild.
+The standalone `scripts/pilot-trial.sh` CLI records one trial with verified Vaillant/adaptive periods and timestamped household comfort observations. It does not change control or require a Rust rebuild.
 
 Reports compare the periods in PostgreSQL, using MID electricity, DHW flow evidence, Leather day/night samples, outside temperature, and decision-log coverage. Unverified gaps are not attributed, and the first 24 elapsed hours of each period are shown separately for carryover. Feedback and telemetry never establish occupancy, controller ownership, or a causal effect on their own.
 
@@ -72,7 +72,7 @@ Inspect `public.heating_pilot_observation` in the energy database. A NULL payloa
 
 For a bounded, read-only natural-charge audit, run on pi5data: `docker exec -i timescaledb psql -X -v ON_ERROR_STOP=1 -U energy -d energy < ~/adaptive-heating-mvp/scripts/pilot-dhw-audit.sql`. It compares independent compressor episodes, timestamped Multical and storage samples, actual hub checkpoints and the latest API observation. The subsequent register span is meter movement, not usable litres; a near crossover in independent polls does not certify one in the hub. Gaps over 60 seconds split episodes. A blank full checkpoint means none was found before the next episode/report cutoff, not that the tank failed to heat.
 
-On pi5data, `bash ~/adaptive-heating-mvp/scripts/pilot-trial.sh latest` shows the current recorded period and source freshness; use `report` for period comparisons, and `feedback ID OBSERVED_AT [NOTE]` only for actual cold feedback. `heating-pilot-review.timer` archives the comparison, DHW audit and minute-observer coverage at 13:27:30 UTC daily in `~/.local/state/adaptive-heating-mvp/trial-reports/`. These are evidence reviews, not switches or expiry timers. Compare actual compressor status inside and outside the verified fixed timer windows; observed register advance is draw evidence, not usable litres.
+On pi5data, `bash ~/adaptive-heating-mvp/scripts/pilot-trial.sh latest` shows the current recorded period and source freshness; use `report` for period comparisons, and `feedback ID OBSERVED_AT PERSON ROOM SENSATION` only for actual comfort observations. `heating-pilot-review.timer` archives the comparison, DHW audit and minute-observer coverage at 13:27:30 UTC daily in `~/.local/state/adaptive-heating-mvp/trial-reports/`. These are evidence reviews, not switches or expiry timers. Compare actual compressor status inside and outside the verified fixed timer windows; observed register advance is draw evidence, not usable litres.
 
 On 2026-11-29 the heating-only controller and matching phone UI were deployed. The phone rendered at 360 px and returned a live no-write preview. Switching, a real control-loop adjustment and feedback idempotence were tested through both binaries against an isolated bus and database, not by starting adaptive heating in the house.
 

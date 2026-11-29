@@ -3919,7 +3919,7 @@ async fn main() -> Result<()> {
     };
 
     let app = axum::Router::new()
-        .route("/trial/feedback", post(feedback::handle))
+        .merge(feedback::routes())
         .route("/status", get(api_status))
         .route("/mode/heating_preview", post(preview::handle))
         .route("/mode/heating_trial", post(lifecycle::api_start))

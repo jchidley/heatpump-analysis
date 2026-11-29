@@ -65,8 +65,8 @@ SELECT source, sample_at, date_trunc('second', :'as_of'::timestamptz - sample_at
             ELSE 'recent' END AS freshness
 FROM latest;
 
-\echo 'Latest Aldora cold feedback by observation time (not a comfort or health verdict).'
-SELECT observation_id, observed_at, recorded_at, mode, phase, period_start, note
+\echo 'Latest comfort feedback by observation time (not a comfort or health verdict).'
+SELECT observation_id, person, room, sensation, observed_at, recorded_at, mode, phase, period_start, note
 FROM pilot_trial.feedback_attribution
 WHERE observed_at <= :'as_of'::timestamptz
 ORDER BY observed_at DESC, observation_id DESC LIMIT 1;

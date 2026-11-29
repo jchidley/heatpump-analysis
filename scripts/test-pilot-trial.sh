@@ -144,6 +144,24 @@ reject feedback future 2999-01-01T00:00:00Z
 reject feedback 'invalid ID' 2024-10-28T07:02:00Z
 reject feedback control 2024-10-28T07:02:00Z $'line\nline'
 
+# Retry compares the normalized room, absolute observation time, person and sensation.
+hot=$(cli feedback hot 2024-10-28T07:02:30Z Carol $'\u00a0Study  ' too_hot)
+retry=$(cli feedback hot 2024-10-28T08:02:30+01:00 Carol Study too_hot)
+[[ "$hot" == "$retry" ]]
+has <(printf '%s\n' "$hot") 'hot|2024-10-28 07:02:30+00|Carol|Study|too_hot|'
+reject feedback hot 2024-10-28T07:02:30Z Jack Study too_hot
+reject feedback hot 2024-10-28T07:02:30Z Carol Office too_hot
+reject feedback hot 2024-10-28T07:02:30Z Carol Study too_cold
+reject feedback hot 2024-10-28T07:02:31Z Carol Study too_hot
+reject feedback hot 2024-10-28T07:02:30Z
+reject feedback within 2024-10-28T07:02:00Z Aldora Aldora too_cold
+reject feedback bad-person 2024-10-28T07:02:00Z carol Study too_hot
+reject feedback bad-sensation 2024-10-28T07:02:00Z Carol Study hot
+reject feedback blank-room 2024-10-28T07:02:00Z Carol $' \t\u00a0' too_hot
+reject feedback long-room 2024-10-28T07:02:00Z Carol "$(printf '%081d' 0)" too_hot
+reject feedback control-room 2024-10-28T07:02:00Z Carol $'Study\nRoom' too_hot
+cli feedback aldora-room 2024-10-28T07:01:00Z Sterling aldora too_cold >/dev/null
+
 # Exact retries after switching must not alter the active or historical periods.
 cli start vaillant 2024-10-27T00:00:00Z "VRC's baseline verified" >/dev/null
 cli close 2024-10-28T00:05:00Z 'Last verified VRC ownership' >/dev/null
@@ -159,7 +177,7 @@ DO $$
 BEGIN
     IF (SELECT count(*) FROM pilot_trial.trial) <> 1 OR
        (SELECT count(*) FROM pilot_trial.period) <> 2 OR
-       (SELECT count(*) FROM pilot_trial.aldora_cold_feedback) <> 3 THEN
+       (SELECT count(*) FROM pilot_trial.aldora_cold_feedback) <> 5 THEN
         RAISE EXCEPTION 'Unexpected ledger counts after retries';
     END IF;
     BEGIN
@@ -179,18 +197,22 @@ has "$tmp/latest-gap" 'adaptive decision|2024-10-27 07:01:00+00|23:58:59|{"mode"
 cli latest 2024-10-28T07:00:00Z >"$tmp/latest-adaptive"
 has "$tmp/latest-adaptive" '|adaptive|carryover|'
 has "$tmp/latest-adaptive" 'Aldora C|2024-10-28 07:00:00+00|00:00:00|18|recent'
-has "$tmp/latest-adaptive" 'adaptive-start|2024-10-28 07:00:00+00|'
+has "$tmp/latest-adaptive" 'adaptive-start|Aldora|—|too_cold|2024-10-28 07:00:00+00|'
+cli latest 2024-10-28T07:03:00Z >"$tmp/latest-hot"
+has "$tmp/latest-hot" 'hot|Carol|Study|too_hot|2024-10-28 07:02:30+00|'
 cli report 2024-10-27T00:00:00Z 2024-10-28T07:05:00Z >"$tmp/report"
 has "$tmp/report" '2024-10-28 00:05:00+00|2024-10-28 07:00:00+00|unverified|'
 has "$tmp/report" '|vaillant|carryover|2024-10-27 00:00:00+00|2024-10-28 00:00:00+00|24.00|0.100|0.1|0|'
 has "$tmp/report" '|vaillant|post_carryover|2024-10-28 00:00:00+00|2024-10-28 00:05:00+00|0.08|—|0.0|—|5|0|—|0|—|'
 has "$tmp/report" '|vaillant|carryover|day|960|1|959|22.00|22.00|0|1'
 has "$tmp/report" '|vaillant|carryover|night|480|3|477|19.33|19.00|2|—'
-has "$tmp/report" '|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:05:00+00|0.08|0.300|30.0|1|5|1|6.00|2|1|2|21.00|1|2024-10-28 07:01:00+00|4.0|see timestamps and coverage|2'
+has "$tmp/report" '|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:05:00+00|0.08|0.300|30.0|1|5|1|6.00|2|1|2|21.00|1|2024-10-28 07:01:00+00|4.0|see timestamps and coverage|3|1'
 has "$tmp/report" '|adaptive|carryover|day|5|1|4|20.80|20.80|0|0'
-has "$tmp/report" 'gap|2024-10-28 00:05:00+00|'
+has "$tmp/report" 'gap|Aldora|—|too_cold|2024-10-28 00:05:00+00|'
 has "$tmp/report" '|unverified|unverified|—|—|—|'
-has "$tmp/report" "|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:00:00+00|18|$note"
+has <(grep '^within|' "$tmp/report") "|adaptive|carryover|2024-10-28 07:00:00+00|—|—|$note"
+has <(grep '^hot|' "$tmp/report") '|adaptive|carryover|2024-10-28 07:00:00+00|—|—|'
+has <(grep '^aldora-room|' "$tmp/report") '|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:00:00+00|18|'
 
 has "$tmp/report" '|adaptive|carryover|2|0|1|10.0|2|1'
 
@@ -199,7 +221,7 @@ cli report 2024-10-27T00:00:30Z 2024-10-27T00:01:01Z >"$tmp/zero"
 has "$tmp/zero" '|vaillant|carryover|2024-10-27 00:00:30+00|2024-10-27 00:01:01+00|0.01|0.000|96.8|0|'
 
 cli report 2024-10-28T00:05:00Z 2024-10-28T07:00:00Z >"$tmp/gap-only"
-has "$tmp/gap-only" 'gap|2024-10-28 00:05:00+00|'
+has "$tmp/gap-only" 'gap|Aldora|—|too_cold|2024-10-28 00:05:00+00|'
 if grep -Eq '(vaillant|adaptive)\|(carryover|post_carryover)\|' "$tmp/gap-only"; then
     echo 'Unverified window must not yield verified metrics or feedback attribution' >&2
     exit 1
@@ -218,4 +240,25 @@ p -qAt -c "select pilot_trial.finish('2024-10-28 07:15Z','Temporal test fixture'
 reject open adaptive 2024-10-28T07:30:00Z 'After finish'
 cli latest 2024-10-28T07:16:00Z > "$tmp/ended"
 has "$tmp/ended" '|ended|'
+# Rehearse the upgrade and rerun in a different disposable database.
+p -q -c 'CREATE DATABASE legacy' >/dev/null
+p -d legacy -q <"$root/scripts/fixtures/pilot-trial/pre-comfort.sql"
+for _ in 1 2; do
+    p -d legacy -q <"$root/deploy/pilot-trial/install.sql" >/dev/null
+    p -d legacy -q <<'SQL'
+DO $$
+DECLARE
+    saved pilot_trial.aldora_cold_feedback;
+BEGIN
+    SELECT * INTO STRICT saved
+    FROM pilot_trial.record_aldora_cold('historical', '2024-10-27 13:00Z', 'Original note');
+    IF (saved.observed_at, saved.note, saved.recorded_at, saved.person, saved.room, saved.sensation, saved.trial)
+        IS DISTINCT FROM ('2024-10-27 13:00Z'::timestamptz, 'Original note',
+            '2024-10-27 15:00Z'::timestamptz, 'Aldora', NULL::text, 'too_cold', true)
+        OR (SELECT count(*) FROM pilot_trial.feedback_attribution) <> 1 THEN
+        RAISE EXCEPTION 'Upgrade or retry changed historical evidence';
+    END IF;
+END $$;
+SQL
+done
 echo 'Pilot trial integration checks passed (disposable TimescaleDB).'

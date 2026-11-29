@@ -1,4 +1,5 @@
 """Host-side assertions. Network requests execute *only* inside the app namespace."""
+from datetime import datetime
 import json
 import subprocess
 import sys
@@ -95,14 +96,67 @@ assert preview.get("summary") and any(cmd == "read -f -c 700 Hc1HeatCurve"
                                       for _, cmd, _ in events()[start:]), preview
 assert not writes(events()) and periods() == before, "preview wrote a register or changed attribution"
 
-# The same observation submitted twice is one cold report, not a mode action.
-cold = json.dumps({"observation_id": "phone-e2e", "observed_at": sql("SELECT (now() - interval '20s')::text").replace(" ", "T") + ":00"})
-for _ in range(2):
-    reply = json.loads(curl("-X", "POST", "-H", "Content-Type: application/json",
-                            "--data-binary", cold, "http://127.0.0.1:3030/api/heating/feedback"))
-    assert reply.get("ok") and reply["observation_id"] == "phone-e2e", reply
-assert sql("SELECT count(*) FROM pilot_trial.aldora_cold_feedback") == "1"
-assert not writes(events()) and periods() == before, "feedback altered control"
+# The phone supplies an explicit device timestamp; a retry sends the same
+# observation ID and instant. Test both sensations through the real hub proxy.
+def feedback(body, via_hub=True):
+    path = ("3030/api/heating/feedback" if via_hub else "3031/trial/feedback")
+    raw = execute(app, "curl", "--noproxy", "*", "-sS", "--max-time", "30",
+                  "-w", "\n%{http_code}", "-H", "Content-Type: application/json",
+                  "--data-binary", json.dumps(body), "http://127.0.0.1:" + path)
+    payload, status = raw.rsplit("\n", 1)
+    return int(status), json.loads(payload)
+
+
+def runtime_status():
+    runtime = json.loads(curl("http://127.0.0.1:3031/status"))
+    return {key: runtime[key] for key in ("mode", "handback_pending", "ledger_close_pending", "target_flow_c")}
+
+
+runtime = runtime_status()
+at = sql("SELECT to_char(now() AT TIME ZONE 'UTC' - interval '20s', "
+         "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+hot = dict(observation_id="phone-hot", observed_at=at, person="Carol",
+           room="  Guest bedroom  ", sensation="too_hot")
+cold = dict(hot, observation_id="phone-cold", person="Sterling",
+            room="Dining room", sensation="too_cold")
+for observation in (hot, cold):
+    status, saved = feedback(observation)
+    assert status == 200 and saved["ok"], (status, saved)
+    assert {k: saved[k] for k in ("observation_id", "person", "room", "sensation")} == {
+        **{k: observation[k] for k in ("observation_id", "person", "sensation")},
+        "room": observation["room"].strip(),
+    }, saved
+    observed = datetime.fromisoformat(saved["observed_at"])
+    assert observed == datetime.fromisoformat(at)
+    assert datetime.fromisoformat(saved["recorded_at"]) > observed
+    assert feedback(dict(observation, room=observation["room"].strip())) == (200, saved)
+
+for changes in (dict(person="Jack"), dict(room="Study"), dict(sensation="too_cold"),
+                dict(observed_at="2024-10-27T00:00:00Z")):
+    status, conflict = feedback(dict(hot, **changes), via_hub=False)
+    assert status == 409 and conflict["ok"] is False, (status, conflict)
+    assert feedback(dict(hot, **changes))[1]["ok"] is False
+
+for changes in (dict(person="carol"), dict(room="\u00a0 "), dict(room="é" * 81),
+                dict(room=None), dict(sensation="warm"), dict(observed_at=""),
+                dict(observed_at="2024-10-27T00:00:00"), dict(observed_at="2999-01-01T00:00:00Z")):
+    status, rejected = feedback(dict(hot, **changes), via_hub=False)
+    assert status == 400 and rejected["ok"] is False, (status, rejected)
+partial = {key: value for key, value in hot.items() if key != "room"}
+assert feedback(partial, via_hub=False)[0] == 400
+
+# Exact old clients still write an Aldora cold observation with no known room.
+legacy = dict(observation_id="legacy-phone", observed_at=at)
+status, saved = feedback(legacy, via_hub=False)
+assert status == 200 and set(saved) == {"ok", "observation_id", "observed_at", "recorded_at"}
+assert feedback(legacy, via_hub=False) == (200, saved)
+assert sql("SELECT observation_id, person, coalesce(room, '<unknown>'), sensation "
+           "FROM pilot_trial.feedback_attribution ORDER BY observation_id") == (
+               "legacy-phone|Aldora|<unknown>|too_cold\n"
+               "phone-cold|Sterling|Dining room|too_cold\n"
+               "phone-hot|Carol|Guest bedroom|too_hot"
+           )
+assert not writes(events()) and periods() == before and runtime_status() == runtime, "feedback altered control"
 
 start = len(events())
 action("start-trial")
@@ -161,4 +215,4 @@ action("start-trial", False)
 action("handback")
 assert not writes(events()[start:]) and periods() == before, "finished study mutated"
 
-print("PASS: phone preview, verified start, idempotent handback, invalid/partial starts, heating-only writes")
+print("PASS: phone preview, comfort feedback/retries without control effects, verified start, idempotent handback, invalid/partial starts, heating-only writes")
