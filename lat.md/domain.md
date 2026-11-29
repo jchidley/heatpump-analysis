@@ -113,11 +113,9 @@ VRC 700 timer windows aligned to Cosy tariff. DHW timing difference is <0.3p/sho
 | 13:00–16:00 | Afternoon Cosy |
 | 22:00–end of day | Evening Cosy. Bank hot water, serve concurrent showers |
 
-`sync_morning_dhw_timer` dynamically enables/disables the 04:00–07:00 window based on predicted T1 at waking time. When T1 is predicted above 40°C, the morning window is removed from the VRC 700 timer to prevent unnecessary charges that would contend with preheat.
+The Vaillant decides whether to charge in each window. In the supervised heating trial these timers, modes and charge requests are outside the controller’s write scope. Preview shows an opportunity, not a guaranteed charge. Observe actual DHW independently; neither unknown litres nor a warm outlet authorises a heating-controller intervention.
 
-⚠ Timer end times use `-:-` (TTM byte `0x90`), never `00:00`. See [[constraints#eBUS Timer Encoding]].
-
-Overnight strategy: charge at 22:00 Cosy, then only schedule a further DHW event if predicted T1 / practical capacity at 07:00 falls below the comfort floor. The controller now scores the active launch slot (22:00 bank, battery-backed overnight pre-emptive launch, 04:00 Cosy launch, later afternoon fallback) and triggers `HwcSFMode=load` when that slot is preferred. Overnight battery-backed launches now use the explicit `energy-hub` topic `emon/tesla/discretionary_headroom_to_next_cosy_kWh`, which represents spare discretionary battery kWh before the next Cosy window. The controller compares that headroom with the expected DHW event kWh for eco vs normal mode. It also uses `dhw.remaining_litres` as a practical-volume signal, capped by the latest `dhw_capacity.recommended_full_litres`, then compared against slot draw budgets (morning 89L, afternoon 72L, overnight 62L). That guards against the known failure mode where T1 still looks warm enough but the usable hot-water budget has already been consumed by real draws. `HwcTimer_<Weekday>` rewrites remain in place as fallback envelopes rather than the primary decision maker. On clean crossover nights, morning DHW is unnecessary (T1 ≈43°C at 07:00 >> 40°C floor).
+Timer end times use `-:-` (TTM byte `0x90`), never `00:00`. See [[constraints#eBUS Timer Encoding]]. The former spring software launch and timer fallback strategy is historical.
 
 ### HP Contention with Heating
 

@@ -4,13 +4,13 @@ V2 model-predictive controller for the Vaillant aroTHERM Plus. DHW and timer beh
 
 ## Control Objective
 
-Minimise total electrical input while keeping Leather in the 20–21°C comfort band during waking hours (07:00–23:00).
+Minimise whole heat-pump electricity while tracking 20.5°C in Leather by day (07:00–23:00 London) and a 20°C overnight floor. Record Aldora’s measured temperatures and cold feedback in both adaptive and Vaillant control periods.
 
 Electrical kWh is the only cost function. COP is a derived intermediate, not a target — if electrical input is minimised, COP is necessarily good. Thermal energy is an output of the physics, not a goal. This principle informs overnight trajectory shape, coast/heat switching and flow-temperature selection.
 
 ## Two-Loop Architecture
 
-VRC 700 treated as a black box. `Z1OpMode=night` (SP=19) on startup eliminates Optimum Start and timer interference. Inner loop closes on `Hc1ActualFlowTempDesired` readback.
+VRC 700 treated as a black box. `Z1OpMode=night` (SP=19) on explicit adaptive activation eliminates Optimum Start and timer interference. Inner loop closes on `Hc1ActualFlowTempDesired` readback.
 
 ### Outer Loop
 
@@ -18,7 +18,7 @@ Runs every 900s ([[src/bin/adaptive-heating-mvp.rs#run_outer_cycle]]). Open-Mete
 
 Uses forecast temperature, solar irradiance, and humidity. `ForecastCache` refreshes every 3600s. When compressor is not actively heating, falls back to `default_delta_t_c` (4.0°C) instead of live flow-return ΔT — prevents target oscillation when flow ≈ return. At the warm low-load end, when forecast outside is within 5°C of the VRC setpoint (19°C) and required flow is ≤28.5°C, the outer loop no longer inverts the heat-curve formula because that mapping becomes ill-conditioned; it seeds the known-safe baseline curve (0.55) and suppresses inner-loop flow chasing so the 60-second loop cannot ramp to curve 4.00 for a 26–27°C target. During active heating, the outer loop also avoids ratcheting the curve back down when the model seed is below the current curve but `Hc1ActualFlowTempDesired` is still materially below `target_flow_c`; this stops the 15-minute loop from fighting the 60-second feedback loop while the VRC is still converging. During DHW or defrost, the controller clears the heating target and records `hold_busy` rather than adjusting heating.
 
-Space-heating demand is generated from a Leather trajectory. During waking hours the target is the midband comfort setpoint (20.5°C). Overnight the target steps down to the comfort-band floor (20.0°C) — a flat hold, not a ramp. Coast is allowed when Leather is above the floor and outside temperature is not in the cold-deficit region. This minimises electrical input: coast is free, and holding the floor at equilibrium flow uses the lowest possible flow temp. See [[heating-control#Overnight Strategy#Trajectory Logic]].
+Space-heating demand is generated from a Leather trajectory. During waking hours the target is the midband comfort setpoint (20.5°C). Overnight the target steps down to the comfort-band floor (20.0°C) — a flat hold, not a ramp. See [[heating-control#Overnight Strategy#Trajectory Logic]].
 
 Cylinder temperature/mode and battery telemetry are read for observation and decision logging only. The previous DHW scheduler and morning-timer fallback behavior is not a current actuator path: DHW timers are fixed/observational, and the controller does not launch DHW via `HwcSFMode=load`. The former `sync_morning_dhw_timer` symbol no longer exists.
 
@@ -39,43 +39,33 @@ Floor guard: halved gain + doubled deadband when `Hc1HeatCurve < 0.25` prevents 
 
 Standby guard: when `Hc1ActualFlowTempDesired < 1.0` the inner loop skips entirely. During HP standby this register reads 0.0, which without the guard causes `error ≈ 29°C` and ramps the curve to 3+ before the next outer tick resets it.
 
-When `target_flow_c` is `None`, the inner loop does nothing. This covers both overnight coast and warm low-load fallback ticks where the outer loop deliberately uses the baseline curve without chasing an ill-conditioned target flow.
+When `target_flow_c` is `None`, the inner loop does nothing. This covers inhibited decisions and warm low-load fallback ticks where the outer loop deliberately uses the baseline curve without chasing an ill-conditioned target flow.
 
 ## Startup and Shutdown
 
-Startup sequence establishes clean control state. Shutdown restores VRC 700 to autonomous operation.
+The service starts passive and does not resume an adaptive period on its own. Recovery of an unfinished physical hand-back is not activation.
 
-**Startup**: `Z1OpMode=night` (value 3) + `Hc1MinFlowTempDesired=19`. Night mode uses `Z1NightTemp` (19°C) permanently — flat setpoint, no timer transitions. MinFlow lowered from 20→19 to remove the hidden floor that prevented genuine coast (curve 0.10 at MinFlow=20 still produced 20°C+ flow).
-
-**Shutdown and requested handback** ([[src/bin/adaptive-heating-mvp.rs#restore_baseline]]): verify/restore the heating baseline `Z1OpMode=auto`, `Hc1HeatCurve=0.55` and `Hc1MinFlowTempDesired=20`. DHW settings and timers are not written. An unverified handback remains pending for recovery.
+On explicit adaptive start, verify baseline and fixed DHW settings, then establish the initial heating curve, minimum flow 19°C and zone night (setpoint 19°C) with forced read-backs. Neither the trial nor its recovery may write DHW. On hand-back, verify/restore only heating curve 0.55, minimum flow 20°C and zone auto. Incomplete hand-back is not success.
 
 ## Modes
 
-Each mode has its own branch in the outer loop. Mode persisted as TOML in state file, changeable via HTTP API.
+The phone offers three explicit actions through the hub. A control period is not the end of a trial; see [[history-evidence#Production Heating Trial]].
 
-| Mode | Behaviour |
-|---|---|
-| `Occupied` | Full comfort targeting (two-loop control) |
-| `ShortAbsence` | Reduced target |
-| `AwayUntil` | 15°C frost protection (curve 0.30, ~£0.50/day vs ~£2.50). Week away saves ~£14 |
-| `Disabled` | No adaptive writes; requested or pending handback may write the heating baseline |
-| `MonitorOnly` | Observe and log after verified handback; pending recovery may write the heating baseline |
+- `POST /mode/heating_preview`: one read-only calculation using live telemetry; the proposed curve/feedback step and observed DHW timer opportunity are recorded separately from real decisions. It never starts a period.
+- `POST /mode/heating_trial`: start supervised space heating, and record an adaptive period only after verified takeover.
+- `POST /handback`: return heating to the Vaillant and record a control period after read-back. It is repeatable and never resumes heating. Use the explicit routes, not old mode buttons.
+- `GET /status`: applied controller mode and pending hand-back. Physical ownership and the trial ledger are distinct; do not assign an ambiguous transfer interval to either period.
+- `POST /trial/feedback`: timestamped cold feedback only. Never changes control. No feedback means no recorded complaint; no shift hours or room threshold are assumed.
 
-API on port 3031: `GET /status`, mode control via `/mode/{mode}`, and `/kill` for disabling/restoring baseline; CLI also provides `status`, `restore-baseline`, and `recover-baseline`. Mobile controls are proxied via z2m-hub (:3030). `/status` reports `handback_pending`; pending recovery is not evidence that baseline restoration has completed.
-
-`/kill` requests a verified heating handback and `Disabled`; activation from a passive mode requires verified prerequisites and startup writes via [[src/bin/adaptive-heating-mvp.rs#reinitialize_ebus]]. Failed activation attempts handback; incomplete recovery remains pending. Startup and service shutdown retain their recovery safeguards.
-
-Transient invalid input or a failed adjustment clears the heating target and holds rather than automatically switching control or writing a baseline. Outer failures log `hold_unverified`; inner failures record the reason. Outdoor values must be plausible and reject nonzero float32 subnormals. The controller also checks `hmu Status01` for early DHW pump activity before permitting heating, even if compressor status still says heating; missing or invalid pump status cannot authorize a write. These details reflect parent commit `94c16a7`, not this documentation branch’s older controller code.
+Invalid or stale critical inputs inhibit adjustments and invalidate the one-minute target rather than ending the trial. Genuine 0°C outdoors is valid; float32 subnormal inputs are not. A positive DHW pump or compressor indication inhibits heating; unknown status cannot authorise a write. Manual overrides and service failure must remain visible in the trial evidence.
 
 ## Overnight Strategy
 
-Overnight heating now follows the same live thermal solver as daytime control, but against a time-varying room target and a coast heuristic.
+The first supervised block uses the thermal solver day and night, without commanding zone-off coasting.
 
 ### Coast Mechanism
 
-Coast turns heating **off** via `Z1OpMode=off` — not a low curve. This was changed after discovering that curve 0.10 at SP=19 with `Hc1MinFlowTempDesired=20` still produced 20°C+ flow temp (the hidden floor prevented genuine coasting).
-
-`RuntimeState.heating_off` tracks when `Z1OpMode=off`. The outer loop restores `Z1OpMode=night` before any active heating write, and leaves the system in `off` only while Leather is at least 0.15°C above the overnight comfort floor, outside temperature is ≥2°C, and waking time is not imminent. Coasting is free (zero electrical input) so the margin is kept tight (just above sensor resolution) to maximise coast duration.
+Zone-off coasting was a feature of the spring pilot, not the current supervised block. The adaptive write path must not turn off heating and then leave it off after a sensor fault. Normal Vaillant operation on control days remains timer-driven.
 
 ### Trajectory Logic
 
@@ -84,14 +74,14 @@ Coast turns heating **off** via `Z1OpMode=off` — not a low curve. This was cha
 **Physics rationale** (lumped-capacitance optimal control): total electrical cost = ∫ Q_hp/COP(T_flow) dt. Heat-pump COP degrades with flow temperature, so higher thermal output → higher flow → worse COP. A linear ramp back-loaded the hardest temperature rise into the final hours, demanding high flow when the room’s exponential approach (τ ≈ 36 h operational) was slowest — the controller could never catch up, arriving 0.3°C below target at 07:00. Simulation (outside 9.5°C): linear ramp used 2.82 kWh; coast-then-hold-floor uses 1.86 kWh (−34%).
 
 - **Target shape**: flat at `target_leather_c − 0.5` (comfort-band floor, 20.0°C). During waking hours, steps to midband target (20.5°C).
-- **Coast phase**: [[src/bin/adaptive-heating-mvp.rs#should_coast_overnight]] allows `Z1OpMode=off` while Leather > floor + 0.15°C (sensor-noise deadband). Coasting is free — every minute at Q=0 is minimum electrical cost.
+- **Trial boundary**: the spring coast heuristic is excluded from the first block. Minimum tuned flow is not a command to switch the zone off.
 - **Hold phase**: once Leather reaches the floor, the thermal solver finds equilibrium flow — the lowest possible flow temp. This IS the electrical minimum: deeper coasting saves thermal energy but the reheat needs T_ss far above target (with τ=36h, reheating 0.5°C in 2.8h requires aiming at T_ss well above target), so the COP penalty from higher reheat flow always exceeds the thermal saving. At outside 9.5°C: hold at 20.0 costs 1.86 kWh; coast to 19.5 then reheat costs 1.96 kWh (+5%); coast to 19.3 costs 2.14 kWh (+15%). The result is even stronger at τ=36h than the original 50h analysis — faster cooling means less coast time and even higher reheat flow.
 - **Waking transition**: at 07:00 the target steps from 20.0 to 20.5°C. The daytime solver handles the 0.5°C lift with the same minimum-flow logic.
-- **Cold night behaviour**: below 2°C outside, the coast gate stays closed and the model keeps heating active.
+- **Comparison**: record this no-zone-off policy in interpreting adaptive versus Vaillant days. Energy for the heat pump includes DHW.
 
 ### Empirical Parameters
 
-Named constants in `adaptive-heating-mvp.rs` that drive overnight decisions. Leather τ (36h) and house HTC (261 W/K) are calibrated parameters in the thermal model (`thermal_geometry.json`), not named constants in the controller.
+Design parameters from the spring pilot; the coast margin below is historical. Leather τ (36h) and house HTC (261 W/K) are calibrated parameters in the thermal model (`thermal_geometry.json`), not named constants in the controller.
 
 | Constant | Value | Rationale |
 |---|---|---|
@@ -110,7 +100,7 @@ COP improves significantly at lower flow temps (from 1,067 heating samples):
 | 8–12°C | COP 5.9 | COP 5.4 | — |
 | 12–18°C | COP 6.3 | COP 5.8 | — |
 
-The real optimisation is minimising total electrical input while keeping Leather ≥20.0°C at 07:00. Lower flow → better COP → less electricity; the coast-then-hold strategy achieves this by letting the room cool for free then holding the comfort floor at equilibrium flow.
+The historical modelling motivates lower-flow trials but is not a measured saving. Evaluate electricity together with both rooms’ comfort and matched operating conditions.
 
 ### Per-Room Comfort Implications
 
@@ -118,7 +108,7 @@ The controller targets Leather but all rooms are on the same circuit. Empirical 
 
 | Room | τ (h) | Actual morning range | Occupied overnight | Status |
 |---|---|---|---|---|
-| aldora | 41 | 20.0–21.3°C | Yes (child) | ✅ Fine — sealed room + body heat holds temp. Mould risk is the problem, not cold. |
+| aldora | 41 | 20.0–21.3°C in the spring sample | Variable shifts; do not infer | In the current trial record actual cold reports and room readings, including on Vaillant days. |
 | jackcarol | 57 | not yet tracked | Yes (2 adults) | ✅ Likely fine — slowest-cooling bedroom, 2 occupants |
 | elvina | 34 | **16.4–19.4°C** | Yes (child, allergies) | ⚠️ **Accepted cold room** — regularly 17°C at 07:00. Current moisture analysis says ventilation is **6.8× Aldora’s rate**. The occupant preference is to keep vents open and the internal door closed, accepting the colder winter room rather than pursuing the vent-closure intervention. |
 | leather | 36 | 20.0–20.5°C | Dog (PRT, door closed) | ✅ Primary control room, held at comfort floor |
@@ -128,7 +118,7 @@ The controller targets Leather but all rooms are on the same circuit. Empirical 
 | hall | 29 | not yet tracked | No | Stairwell, transit only |
 | kitchen | 27 | not yet tracked | No | No radiator, unoccupied |
 
-Actual morning temps from 7 days of sensor data (31 Mar–7 Apr). Elvina is the only occupied bedroom with a comfort problem: it cools from ~18–20°C at bedtime to 16–17°C by morning. Current overnight moisture analysis (full proxy-network baseline, now cross-checkable against the deployed outdoor sensor) says nearly all excess UA is ventilation (ACH ≈1.0 vs model 0.51; **6.8× Aldora’s rate**), not fabric. A vent-closure intervention would likely cut UA 32→17 W/K (+3°C overnight), but that is no longer the operational plan: the occupant wants vents open, the internal door closed, and accepts the colder room in winter. Leather emonth2 humidity confirms low ventilation (dog + closed door → ΔAH 0.39 g/m³, consistent with ACH ~0.6). Aldora is the opposite — sealed and warm overnight but with a mould risk from inadequate ventilation.
+The following observations and occupant assumptions are historical (31 Mar–7 Apr), not a current all-room comfort verdict. Elvina is the only occupied bedroom with a comfort problem: it cools from ~18–20°C at bedtime to 16–17°C by morning. Current overnight moisture analysis (full proxy-network baseline, now cross-checkable against the deployed outdoor sensor) says nearly all excess UA is ventilation (ACH ≈1.0 vs model 0.51; **6.8× Aldora’s rate**), not fabric. A vent-closure intervention would likely cut UA 32→17 W/K (+3°C overnight), but that is no longer the operational plan: the occupant wants vents open, the internal door closed, and accepts the colder room in winter. Leather emonth2 humidity confirms low ventilation (dog + closed door → ΔAH 0.39 g/m³, consistent with ACH ~0.6). Aldora is the opposite — sealed and warm overnight but with a mould risk from inadequate ventilation.
 
 ### DHW observation and retired scheduling
 

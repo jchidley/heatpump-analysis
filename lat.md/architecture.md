@@ -35,7 +35,7 @@ adaptive-heating-mvp.rs (separate binary)
   ├── ebusd TCP :8888 (VRC 700 reads/writes)
   ├── TimescaleDB / PostgreSQL (latest-value reads + decision-log mirror)
   ├── Open-Meteo HTTP (hourly forecast)
-  └── Axum HTTP :3031 (status/mode/kill API)
+  └── Axum HTTP :3031 (status, preview, trial, hand-back and feedback)
 ```
 
 Key isolation: `analysis.rs` has no dependency on `db.rs` — operates purely on Polars DataFrames. `thermal.rs` has no dependency on `config.rs` — uses its own `ThermalConfig` from `model/thermal-config.toml`. `gaps.rs` bypasses `db.rs` entirely.
@@ -64,7 +64,7 @@ Open-Meteo forecast drives the outer loop, which solves for minimum-electrical-i
 
 The path is: Open-Meteo forecast → outer loop → trajectory-aware [[src/thermal/display.rs#bisect_mwt_for_room]] solve → target flow → inner loop → eBUS `Hc1HeatCurve` write. The controller now requires PostgreSQL for latest-value reads and mirrors each decision row into TimescaleDB, with local JSONL logging side-by-side.
 
-Mobile controls: phone → z2m-hub (:3030) `/api/heating/*` → HTTP proxy → adaptive-heating-mvp (:3031) `/mode/*`, `/status`, `/kill`.
+Mobile controls: phone → z2m-hub (:3030) `/api/heating/*` → HTTP proxy → adaptive-heating-mvp (:3031) explicit preview, start and hand-back routes. Cold feedback is relayed separately and never controls the plant.
 
 ### History Evidence Path
 

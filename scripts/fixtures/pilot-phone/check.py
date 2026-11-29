@@ -95,6 +95,15 @@ assert preview.get("summary") and any(cmd == "read -f -c 700 Hc1HeatCurve"
                                       for _, cmd, _ in events()[start:]), preview
 assert not writes(events()) and periods() == before, "preview wrote a register or changed attribution"
 
+# The same observation submitted twice is one cold report, not a mode action.
+cold = json.dumps({"observation_id": "phone-e2e", "observed_at": sql("SELECT (now() - interval '20s')::text").replace(" ", "T") + ":00"})
+for _ in range(2):
+    reply = json.loads(curl("-X", "POST", "-H", "Content-Type: application/json",
+                            "--data-binary", cold, "http://127.0.0.1:3030/api/heating/feedback"))
+    assert reply.get("ok") and reply["observation_id"] == "phone-e2e", reply
+assert sql("SELECT count(*) FROM pilot_trial.aldora_cold_feedback") == "1"
+assert not writes(events()) and periods() == before, "feedback altered control"
+
 start = len(events())
 action("start-trial")
 verified_before_open(events()[start:], "adaptive")

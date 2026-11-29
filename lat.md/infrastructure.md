@@ -193,7 +193,7 @@ DHW timer windows aligned to Cosy tariff. All end times use `-:-` not `00:00`.
 | HwcTempDesired | 45°C | Optimal per analysis |
 | HwcSFMode | auto | Must be auto for timers. Boost = `load`, should auto-revert |
 | HwcMode (hmu) | eco / normal | Readable via eBUS for status and scheduler inputs, but read-only from external masters |
-| HwcTimer (all days) | 04:00;07:00;13:00;16:00;22:00;-:- | Three Cosy windows matching tariff. Runtime slot matching may still normalize imported evening tariff windows to `23:59` for same-day comparisons, but anything written to the VRC 700 must encode end-of-day as `-:-`. `sync_morning_dhw_timer` may rewrite one weekday to `13:00;16:00;22:00;-:-;-:-;-:-` when predicted T1 at 07:00 is ≥40°C. Dedup state cleared on write failure and on startup |
+| HwcTimer (all days) | 04:00;07:00;13:00;16:00;22:00;-:- | Fixed Vaillant windows, with `-:-` for end of day. Heating-only software reads these settings and never writes them. |
 | CylinderChargeHyst | 5K | Triggers at 40°C |
 | MaxCylinderChargeTime | 120 min | |
 | HwcLockTime | 60 min | Anti-cycle lockout |
