@@ -1,0 +1,9 @@
+[Unit]
+Description=Observe the heating trial once a minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

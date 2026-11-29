@@ -1,0 +1,10 @@
+[Unit]
+Description=Record live heating pilot and hub status (no plant writes)
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+User=jack
+ExecStart=/bin/bash /home/jack/adaptive-heating-mvp/scripts/observe-heating-pilot.sh
+TimeoutStartSec=25
+NoNewPrivileges=yes

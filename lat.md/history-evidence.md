@@ -53,3 +53,9 @@ Historical review is for retrospective evidence, not live control decisions.
 - Prefer `heating-history` / `dhw-history` over manual source stitching
 - Treat `history-review` verdicts as heuristic summaries, not final truth
 - Separate direct observations, derived fields, and warning-backed inferences when promoting facts into plan docs or `lat.md/`
+
+## Live pilot observation
+
+During the November supervised space-heating trial, `heating-pilot-observer.timer` on pi5data samples the controller's cached `/status` and the hub's cached `/api/hot-water` once a minute. Inspect `public.heating_pilot_observation` in the energy database. A NULL payload means the expected response was unavailable or malformed; gaps in observation time are missing coverage, not proof that the house held its previous state. The observer does not change modes, force bus reads or write `dhw` checkpoints. Observe DHW separately using its own meter timestamps and eBUS history.
+
+`bash scripts/verify-vaillant-period.sh --save` on pi5data force-reads the autonomous settings and all seven hot-water timers, checks the controller is disabled with no target before and after, and publishes a timestamped record under `~/.local/state/adaptive-heating-mvp/period-readbacks/` only on success. It is not a restore command and a snapshot is not proof of continuous control. The first verified snapshot ended at 2026-11-29 13:27:00 UTC; minute observation began at 13:28:07 UTC.
