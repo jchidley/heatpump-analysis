@@ -52,9 +52,27 @@ ALTER TABLE pilot_trial.aldora_cold_feedback
         CHECK (room = pilot_trial.trim_feedback_room(room)
                AND length(room) BETWEEN 1 AND 80
                AND room !~ U&'[\0001-\001F\007F-\009F]'),
-    ADD COLUMN IF NOT EXISTS sensation text NOT NULL DEFAULT 'too_cold'
-        CHECK (sensation IN ('too_hot', 'too_cold')
-               AND (room IS NOT NULL OR (person = 'Aldora' AND sensation = 'too_cold')));
+    ADD COLUMN IF NOT EXISTS sensation text NOT NULL DEFAULT 'too_cold';
+
+-- Install the widened check before retiring the original inline check. Both
+-- changes are transactional and serialized by the installer lock above.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'pilot_trial.aldora_cold_feedback'::regclass
+          AND conname = 'comfort_feedback_sensation_check'
+    ) THEN
+        ALTER TABLE pilot_trial.aldora_cold_feedback
+            ADD CONSTRAINT comfort_feedback_sensation_check
+            CHECK (sensation IN ('too_hot', 'too_cold', 'ok')
+                   AND (room IS NOT NULL OR (person = 'Aldora' AND sensation = 'too_cold')));
+    END IF;
+END;
+$$;
+
+ALTER TABLE pilot_trial.aldora_cold_feedback
+    DROP CONSTRAINT IF EXISTS aldora_cold_feedback_check;
 
 -- Start creates the singleton and its first period atomically. Open requires a
 -- closed predecessor. Both serialize with close via the singleton row lock.

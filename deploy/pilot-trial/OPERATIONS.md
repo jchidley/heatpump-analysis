@@ -45,13 +45,13 @@ read -r -p 'Stable observation ID: ' OBSERVATION_ID
 read -r -p 'When it was observed (RFC3339 with offset): ' OBSERVED_AT
 read -r -p 'Person: ' PERSON
 read -r -p 'Room: ' ROOM
-read -r -p 'Sensation (too_hot or too_cold): ' SENSATION
+read -r -p 'Sensation (too_hot, too_cold, or ok): ' SENSATION
 bash scripts/pilot-trial.sh feedback "$OBSERVATION_ID" "$OBSERVED_AT" "$PERSON" "$ROOM" "$SENSATION"
 ```
 
 For verified fallback, close and then open `vaillant`. Repeating the same operation with the same instant/evidence (or the same observation ID and contents) is a no-op, even after later handovers. Conflicting retries fail; the CLI has no overwrite, deletion, or backfill-by-guessing command. While a verified period remains open, it is attributed through the query cutoff; close promptly when verification no longer applies.
 
-On an existing ledger, rerun `bash scripts/pilot-trial.sh install` **before** using the new controller or report queries. The additive upgrade preserves IDs, times and notes. Old two-field HTTP requests and `feedback ID OBSERVED_AT [NOTE]` still mean Aldora/`too_cold` with unknown room. Legacy and general observations share one ID namespace. Times are compared as instants at PostgreSQL microsecond precision; the ledger rejects future observation times. The phone fills a blank time using its clock and must reuse that timestamp on retry.
+On an existing ledger, rerun `bash scripts/pilot-trial.sh install` **before** using the new controller or report queries. The upgrade widens the sensation check in place without rewriting existing observations. Only legacy Aldora/`too_cold` observations may have an unknown room. Old two-field HTTP requests and `feedback ID OBSERVED_AT [NOTE]` still mean Aldora/`too_cold` with unknown room. Legacy and general observations share one ID namespace. Times are compared as instants at PostgreSQL microsecond precision; the ledger rejects future observation times. The phone fills a blank time using its clock and must reuse that timestamp on retry.
 
 ## Query and interpret
 
@@ -75,7 +75,7 @@ bash scripts/pilot-trial.sh report "$FROM" "$UNTIL"
 | Leather | `emonth.temperature` minute means. London clock day is `[07:00, 23:00)` with 20–21°C band; night uses the 20°C floor. Shows sampled/missing slots and below/above-band counts among observed slots only. Slot counts include partial edge slots and handle London DST. They are not durations or occupancy estimates. |
 | Aldora | `zigbee` device `aldora_temp_humid` gives observed sensor context only. Only feedback explicitly naming the room `aldora` (case-insensitive) includes the latest valid reading no more than 30 minutes **before or at** observation time, if any. Unknown rooms and other rooms have no attached Aldora reading. |
 
-Each feedback row shows person, room (unknown for legacy reports), sensation, observed time and recording time. The comparison counts hot and cold separately. No report is not confirmation of comfort.
+Each feedback row shows person, room (unknown for legacy reports), sensation, observed time and recording time. `latest` shows the most recent explicit observation, or no row if none exists at the cutoff. The comparison counts `too_hot`, `too_cold`, and explicitly submitted `ok` separately. All three counts are zero in a slice with no feedback; no report is not confirmation of comfort.
 
 Temperature summaries use finite readings in broad plausibility bounds (rooms 0–50°C, outside −50–60°C excluding nonzero float32 subnormals); flow uses 0–3000 L/h. Compare like weather and time-of-day with adequate source coverage and review DHW and carryover before drawing conclusions. This is an observational trial, not a weather-normalised savings estimate, automated safety gate, or causal claim.
 
@@ -95,4 +95,4 @@ To exercise the real hub proxy, controller, and fake eBUS in an isolated Podman 
 bash scripts/test-pilot-phone.sh target/debug/adaptive-heating-mvp "$HOME/git/z2m-hub/target/debug/z2m-hub"
 ```
 
-The phone fixture checks both sensations, saved fields, retries, conflicts, and that feedback leaves eBUS writes, controller mode and period attribution unchanged.
+The phone fixture checks all three sensations, saved fields, retries, conflicts, and that feedback leaves eBUS writes, controller mode and period attribution unchanged.

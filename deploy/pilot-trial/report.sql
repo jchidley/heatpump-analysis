@@ -47,7 +47,7 @@ SELECT w.period_start, w.mode, w.phase, w.from_at, w.until_at,
        CASE WHEN w.mode = 'adaptive' AND decisions.decision_rows = 0 THEN 'no adaptive rows'
             WHEN w.mode = 'vaillant' AND decisions.decision_rows > 0 THEN 'decision logs expected; check observed mode'
             ELSE 'see timestamps and coverage' END AS controller_evidence,
-       feedback.cold_reports, feedback.hot_reports
+       feedback.cold_reports, feedback.hot_reports, feedback.ok_reports
 FROM windows w
 CROSS JOIN LATERAL (
     -- Deltas never cross report/phase/verified boundaries. No interpolation,
@@ -110,7 +110,8 @@ CROSS JOIN LATERAL (
 ) decisions
 CROSS JOIN LATERAL (
     SELECT count(*) FILTER (WHERE sensation = 'too_cold') AS cold_reports,
-           count(*) FILTER (WHERE sensation = 'too_hot') AS hot_reports
+           count(*) FILTER (WHERE sensation = 'too_hot') AS hot_reports,
+           count(*) FILTER (WHERE sensation = 'ok') AS ok_reports
     FROM pilot_trial.aldora_cold_feedback
     WHERE observed_at >= w.from_at AND observed_at < w.until_at
 ) feedback
@@ -154,7 +155,7 @@ CROSS JOIN LATERAL (
 ) leather
 ORDER BY w.from_at, leather.daypart;
 
-\echo 'Comfort feedback (observations only; no report is not confirmation of comfort).'
+\echo 'Comfort feedback (ok is an explicit observation; no report is not confirmation of comfort).'
 SELECT f.observation_id, f.person, f.room, f.sensation, f.observed_at, f.recorded_at,
        f.mode, f.phase, f.period_start,
        room.time AS prior_room_sample_at, room.temperature AS prior_room_c, f.note

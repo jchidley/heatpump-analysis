@@ -10,7 +10,7 @@ Usage: bash scripts/pilot-trial.sh COMMAND
   open MODE VERIFIED_FROM EVIDENCE     Start the next verified period after close
   finish                              End the study only after verified Vaillant hand-back
   feedback ID OBSERVED_AT PERSON ROOM SENSATION
-                                        Record too_hot or too_cold (room 1–80 characters)
+                                        Record too_hot, too_cold, or ok (room 1–80 characters)
   feedback ID OBSERVED_AT [NOTE]       Legacy Aldora cold observation, room unknown
   latest [AT]                          Attribution and latest evidence as of AT
   report [FROM UNTIL]                   Compare recorded periods, excluding unverified gaps

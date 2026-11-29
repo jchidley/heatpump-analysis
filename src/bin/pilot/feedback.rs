@@ -45,6 +45,7 @@ impl Person {
 enum Sensation {
     TooHot,
     TooCold,
+    Ok,
 }
 
 impl Sensation {
@@ -52,6 +53,7 @@ impl Sensation {
         match self {
             Self::TooHot => "too_hot",
             Self::TooCold => "too_cold",
+            Self::Ok => "ok",
         }
     }
 }
@@ -91,7 +93,7 @@ async fn handle(
     let Ok(Json(report)) = report else {
         return failure(
             StatusCode::BAD_REQUEST,
-            "Expected observation_id, observed_at, person (Jack/Carol/Elvina/Aldora/Sterling), room, and sensation (too_hot/too_cold)",
+            "Expected observation_id, observed_at, person (Jack/Carol/Elvina/Aldora/Sterling), room, and sensation (too_hot/too_cold/ok)",
         );
     };
     let (id, at, details) = match &report {

@@ -97,7 +97,7 @@ assert preview.get("summary") and any(cmd == "read -f -c 700 Hc1HeatCurve"
 assert not writes(events()) and periods() == before, "preview wrote a register or changed attribution"
 
 # The phone supplies an explicit device timestamp; a retry sends the same
-# observation ID and instant. Test both sensations through the real hub proxy.
+# observation ID and instant. Test all three sensations through the real hub proxy.
 def feedback(body, via_hub=True):
     path = ("3030/api/heating/feedback" if via_hub else "3031/trial/feedback")
     raw = execute(app, "curl", "--noproxy", "*", "-sS", "--max-time", "30",
@@ -119,7 +119,9 @@ hot = dict(observation_id="phone-hot", observed_at=at, person="Carol",
            room="  Guest bedroom  ", sensation="too_hot")
 cold = dict(hot, observation_id="phone-cold", person="Sterling",
             room="Dining room", sensation="too_cold")
-for observation in (hot, cold):
+ok = dict(hot, observation_id="phone-ok", person="Jack",
+          room="  Study  ", sensation="ok")
+for observation in (hot, cold, ok):
     status, saved = feedback(observation)
     assert status == 200 and saved["ok"], (status, saved)
     assert {k: saved[k] for k in ("observation_id", "person", "room", "sensation")} == {
@@ -138,12 +140,14 @@ for changes in (dict(person="Jack"), dict(room="Study"), dict(sensation="too_col
     assert feedback(dict(hot, **changes))[1]["ok"] is False
 
 for changes in (dict(person="carol"), dict(room="\u00a0 "), dict(room="é" * 81),
-                dict(room=None), dict(sensation="warm"), dict(observed_at=""),
+                dict(room=None), dict(sensation="warm"), dict(sensation="OK"), dict(observed_at=""),
                 dict(observed_at="2024-10-27T00:00:00"), dict(observed_at="2999-01-01T00:00:00Z")):
     status, rejected = feedback(dict(hot, **changes), via_hub=False)
     assert status == 400 and rejected["ok"] is False, (status, rejected)
-partial = {key: value for key, value in hot.items() if key != "room"}
-assert feedback(partial, via_hub=False)[0] == 400
+for required in ("room", "sensation"):
+    partial = {key: value for key, value in ok.items() if key != required}
+    assert feedback(partial, via_hub=False)[0] == 400
+assert feedback(dict(ok, sensation="too_hot"), via_hub=False)[0] == 409
 
 # Exact old clients still write an Aldora cold observation with no known room.
 legacy = dict(observation_id="legacy-phone", observed_at=at)
@@ -154,7 +158,8 @@ assert sql("SELECT observation_id, person, coalesce(room, '<unknown>'), sensatio
            "FROM pilot_trial.feedback_attribution ORDER BY observation_id") == (
                "legacy-phone|Aldora|<unknown>|too_cold\n"
                "phone-cold|Sterling|Dining room|too_cold\n"
-               "phone-hot|Carol|Guest bedroom|too_hot"
+               "phone-hot|Carol|Guest bedroom|too_hot\n"
+               "phone-ok|Jack|Study|ok"
            )
 assert not writes(events()) and periods() == before and runtime_status() == runtime, "feedback altered control"
 

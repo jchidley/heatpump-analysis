@@ -161,6 +161,11 @@ reject feedback blank-room 2024-10-28T07:02:00Z Carol $' \t\u00a0' too_hot
 reject feedback long-room 2024-10-28T07:02:00Z Carol "$(printf '%081d' 0)" too_hot
 reject feedback control-room 2024-10-28T07:02:00Z Carol $'Study\nRoom' too_hot
 cli feedback aldora-room 2024-10-28T07:01:00Z Sterling aldora too_cold >/dev/null
+ok=$(cli feedback explicit-ok 2024-10-28T07:03:00Z Jack ' Study ' ok)
+[[ "$ok" == "$(cli feedback explicit-ok 2024-10-28T07:03:00Z Jack Study ok)" ]]
+has <(printf '%s\n' "$ok") 'explicit-ok|2024-10-28 07:03:00+00|Jack|Study|ok|'
+reject feedback explicit-ok 2024-10-28T07:03:00Z Jack Study too_hot
+reject feedback uppercase-ok 2024-10-28T07:03:00Z Jack Study OK
 
 # Exact retries after switching must not alter the active or historical periods.
 cli start vaillant 2024-10-27T00:00:00Z "VRC's baseline verified" >/dev/null
@@ -177,7 +182,7 @@ DO $$
 BEGIN
     IF (SELECT count(*) FROM pilot_trial.trial) <> 1 OR
        (SELECT count(*) FROM pilot_trial.period) <> 2 OR
-       (SELECT count(*) FROM pilot_trial.aldora_cold_feedback) <> 5 THEN
+       (SELECT count(*) FROM pilot_trial.aldora_cold_feedback) <> 6 THEN
         RAISE EXCEPTION 'Unexpected ledger counts after retries';
     END IF;
     BEGIN
@@ -191,6 +196,10 @@ SQL
 
 cli latest 2024-10-27T00:00:00Z >"$tmp/latest-before"
 has "$tmp/latest-before" 'adaptive decision|—|—|—|missing'
+# No feedback rows before the first submission; the heading is not an implicit ok.
+if grep -Eq '\|(too_hot|too_cold|ok)\|' "$tmp/latest-before"; then
+    echo 'Unexpected comfort observation before any feedback' >&2; exit 1
+fi
 cli latest 2024-10-28T06:59:59Z >"$tmp/latest-gap"
 has "$tmp/latest-gap" '|unverified|unverified|'
 has "$tmp/latest-gap" 'adaptive decision|2024-10-27 07:01:00+00|23:58:59|{"mode": "observe", "action": "hold"}|stale'
@@ -198,20 +207,24 @@ cli latest 2024-10-28T07:00:00Z >"$tmp/latest-adaptive"
 has "$tmp/latest-adaptive" '|adaptive|carryover|'
 has "$tmp/latest-adaptive" 'Aldora C|2024-10-28 07:00:00+00|00:00:00|18|recent'
 has "$tmp/latest-adaptive" 'adaptive-start|Aldora|—|too_cold|2024-10-28 07:00:00+00|'
-cli latest 2024-10-28T07:03:00Z >"$tmp/latest-hot"
+cli latest 2024-10-28T07:02:59Z >"$tmp/latest-hot"
 has "$tmp/latest-hot" 'hot|Carol|Study|too_hot|2024-10-28 07:02:30+00|'
+cli latest 2024-10-28T07:03:00Z >"$tmp/latest-ok"
+has "$tmp/latest-ok" 'explicit-ok|Jack|Study|ok|2024-10-28 07:03:00+00|'
 cli report 2024-10-27T00:00:00Z 2024-10-28T07:05:00Z >"$tmp/report"
 has "$tmp/report" '2024-10-28 00:05:00+00|2024-10-28 07:00:00+00|unverified|'
 has "$tmp/report" '|vaillant|carryover|2024-10-27 00:00:00+00|2024-10-28 00:00:00+00|24.00|0.100|0.1|0|'
 has "$tmp/report" '|vaillant|post_carryover|2024-10-28 00:00:00+00|2024-10-28 00:05:00+00|0.08|—|0.0|—|5|0|—|0|—|'
 has "$tmp/report" '|vaillant|carryover|day|960|1|959|22.00|22.00|0|1'
 has "$tmp/report" '|vaillant|carryover|night|480|3|477|19.33|19.00|2|—'
-has "$tmp/report" '|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:05:00+00|0.08|0.300|30.0|1|5|1|6.00|2|1|2|21.00|1|2024-10-28 07:01:00+00|4.0|see timestamps and coverage|3|1'
+has "$tmp/report" '|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:05:00+00|0.08|0.300|30.0|1|5|1|6.00|2|1|2|21.00|1|2024-10-28 07:01:00+00|4.0|see timestamps and coverage|3|1|1'
 has "$tmp/report" '|adaptive|carryover|day|5|1|4|20.80|20.80|0|0'
 has "$tmp/report" 'gap|Aldora|—|too_cold|2024-10-28 00:05:00+00|'
 has "$tmp/report" '|unverified|unverified|—|—|—|'
 has <(grep '^within|' "$tmp/report") "|adaptive|carryover|2024-10-28 07:00:00+00|—|—|$note"
 has <(grep '^hot|' "$tmp/report") '|adaptive|carryover|2024-10-28 07:00:00+00|—|—|'
+has "$tmp/report" 'explicit-ok|Jack|Study|ok|2024-10-28 07:03:00+00|'
+has <(grep '^explicit-ok|' "$tmp/report") '|adaptive|carryover|2024-10-28 07:00:00+00|—|—|'
 has <(grep '^aldora-room|' "$tmp/report") '|adaptive|carryover|2024-10-28 07:00:00+00|2024-10-28 07:00:00+00|18|'
 
 has "$tmp/report" '|adaptive|carryover|2|0|1|10.0|2|1'
@@ -219,6 +232,7 @@ has "$tmp/report" '|adaptive|carryover|2|0|1|10.0|2|1'
 # A measured zero with coverage must not be displayed as missing.
 cli report 2024-10-27T00:00:30Z 2024-10-27T00:01:01Z >"$tmp/zero"
 has "$tmp/zero" '|vaillant|carryover|2024-10-27 00:00:30+00|2024-10-27 00:01:01+00|0.01|0.000|96.8|0|'
+has "$tmp/zero" '|see timestamps and coverage|0|0|0'
 
 cli report 2024-10-28T00:05:00Z 2024-10-28T07:00:00Z >"$tmp/gap-only"
 has "$tmp/gap-only" 'gap|Aldora|—|too_cold|2024-10-28 00:05:00+00|'
@@ -258,6 +272,61 @@ BEGIN
         OR (SELECT count(*) FROM pilot_trial.feedback_attribution) <> 1 THEN
         RAISE EXCEPTION 'Upgrade or retry changed historical evidence';
     END IF;
+END $$;
+SQL
+done
+# The pre-comfort rehearsal cannot catch an old inline CHECK left in place.
+# Start with the deployed comfort DDL and prove it rejects ok before upgrading.
+p -q -c 'CREATE DATABASE deployed_comfort' >/dev/null
+p -d deployed_comfort -q <"$root/scripts/fixtures/pilot-trial/deployed-comfort.sql"
+p -d deployed_comfort -q <<'SQL'
+DO $$
+DECLARE rejected_by text;
+BEGIN
+    INSERT INTO pilot_trial.aldora_cold_feedback (observation_id, observed_at, person, room, sensation)
+    VALUES ('upgrade-ok', '2024-10-27 14:30Z', 'Jack', 'Study', 'ok');
+    RAISE EXCEPTION 'Deployed comfort schema unexpectedly accepted ok';
+EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+    IF rejected_by <> 'aldora_cold_feedback_check' THEN RAISE; END IF;
+END $$;
+CREATE TABLE original_feedback AS SELECT * FROM pilot_trial.aldora_cold_feedback;
+SQL
+for _ in 1 2; do
+    p -d deployed_comfort -q <"$root/deploy/pilot-trial/install.sql" >/dev/null
+    p -d deployed_comfort -q <<'SQL'
+DO $$
+DECLARE invalid record;
+BEGIN
+    IF EXISTS (
+        SELECT * FROM original_feedback
+        EXCEPT ALL
+        SELECT * FROM pilot_trial.aldora_cold_feedback
+    ) THEN
+        RAISE EXCEPTION 'Upgrade changed or lost existing comfort observations';
+    END IF;
+
+    PERFORM pilot_trial.record_feedback('upgrade-ok', '2024-10-27 14:30Z', 'Jack', 'Study', 'ok');
+    IF (SELECT sensation FROM pilot_trial.feedback_attribution WHERE observation_id = 'upgrade-ok')
+        IS DISTINCT FROM 'ok' OR (SELECT count(*) FROM pilot_trial.aldora_cold_feedback) <> 4 THEN
+        RAISE EXCEPTION 'Upgrade or rerun failed to retain exactly one ok observation';
+    END IF;
+
+    FOR invalid IN SELECT * FROM (VALUES
+        ('Aldora', NULL, 'ok'),
+        ('Aldora', NULL, 'too_hot'),
+        ('Jack', NULL, 'too_cold'),
+        ('Jack', 'Study', 'warm'),
+        ('Unknown', 'Study', 'ok'),
+        ('Jack', '', 'ok')
+    ) AS cases(person, room, sensation) LOOP
+        BEGIN
+            INSERT INTO pilot_trial.aldora_cold_feedback (observation_id, observed_at, person, room, sensation)
+            VALUES ('invalid-upgrade', '2024-10-27 14:30Z', invalid.person, invalid.room, invalid.sensation);
+            RAISE EXCEPTION 'Upgrade weakened ledger validation: %', invalid;
+        EXCEPTION WHEN check_violation THEN NULL;
+        END;
+    END LOOP;
 END $$;
 SQL
 done
