@@ -1,5 +1,7 @@
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL TIME ZONE 'UTC';
+SET LOCAL jit=off;
+SET LOCAL statement_timeout='60s';
 SELECT COALESCE(NULLIF(:'at', '')::timestamptz, transaction_timestamp()) AS as_of
 \gset
 SELECT :'as_of'::timestamptz <= transaction_timestamp() AS valid_time

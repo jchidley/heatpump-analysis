@@ -1,5 +1,7 @@
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL TIME ZONE 'UTC';
+SET LOCAL jit=off;
+SET LOCAL statement_timeout='60s';
 SELECT COALESCE(NULLIF(:'from', '')::timestamptz, '-infinity') AS report_from,
        least(NULLIF(:'until', '')::timestamptz, transaction_timestamp()) AS report_until
 \gset
@@ -43,7 +45,7 @@ SELECT w.period_start, w.mode, w.phase, w.from_at, w.until_at,
        decisions.last_decision_at,
        decisions.max_silence_min,
        CASE WHEN w.mode = 'adaptive' AND decisions.decision_rows = 0 THEN 'no adaptive rows'
-            WHEN w.mode = 'vaillant' AND decisions.decision_rows > 0 THEN 'rows during Vaillant'
+            WHEN w.mode = 'vaillant' AND decisions.decision_rows > 0 THEN 'decision logs expected; check observed mode'
             ELSE 'see timestamps and coverage' END AS controller_evidence,
        feedback.cold_reports
 FROM windows w
@@ -68,7 +70,7 @@ CROSS JOIN LATERAL (
 CROSS JOIN LATERAL (
     WITH ebus AS (
         SELECT date_trunc('minute', time) AS slot,
-               avg(value) FILTER (WHERE field = 'OutsideTemp' AND value BETWEEN -50 AND 60)
+               avg(value) FILTER (WHERE field = 'OutsideTemp' AND value BETWEEN -50 AND 60 AND (value=0 OR abs(value) >= 1.17549435e-38))
                    AS outside_c,
                bool_or(value > 900) FILTER
                    (WHERE field = 'BuildingCircuitFlow' AND value BETWEEN 0 AND 3000) AS dhw
@@ -151,7 +153,7 @@ CROSS JOIN LATERAL (
 ) leather
 ORDER BY w.from_at, leather.daypart;
 
-\echo 'Aldora cold feedback (observations only; no feedback is not evidence of comfort).'
+\echo 'Aldora cold feedback (observations only; no feedback means no cold complaint recorded, not confirmed comfort).'
 SELECT f.observation_id, f.observed_at, f.recorded_at, f.mode, f.phase, f.period_start,
        room.time AS prior_room_sample_at, room.temperature AS prior_room_c, f.note
 FROM pilot_trial.feedback_attribution f

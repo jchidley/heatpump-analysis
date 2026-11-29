@@ -57,13 +57,13 @@ bash scripts/pilot-trial.sh report "$FROM" "$UNTIL"
 | Evidence | Meaning and limits |
 |---|---|
 | Carryover | First 24 **elapsed** hours after every verified start, including the first period. Reported separately, not a claim that the building has equilibrated after 24 h. |
-| Controller | `adaptive_heating_mvp` decision count, last timestamp, and longest silence including window edges. No adaptive rows is missing decision evidence, not a service diagnosis. Rows in Vaillant need review; even recent rows do not prove actuation. |
+| Controller | `adaptive_heating_mvp` decision count, last timestamp, and longest silence including window edges. No adaptive rows is missing decision evidence, not a service diagnosis. Disabled hold rows are expected in Vaillant control; even recent rows do not prove actuation. |
 | Energy | Whole heat-pump MID counter `heatpump."electric_Energy"` in cumulative kWh, including DHW and standby. Only nonnegative adjacent deltas no more than 60 seconds apart, with both endpoints inside the comparison slice, contribute. Counter drops, invalid samples, and long gaps break coverage; no reset repair, interpolation, or space-heating subtraction. An observed zero with coverage differs from a missing result. Compare duration and meter coverage before interpreting totals. |
 | Weather and DHW | `ebusd_poll.OutsideTemp` mean of observed minute means, and number of valid `BuildingCircuitFlow` minutes with any sample above 900 L/h. This is a charge-flow proxy, not exact runtime, water use, or DHW electricity. No flow samples means unknown, not zero charge minutes. |
 | Leather | `emonth.temperature` minute means. London clock day is `[07:00, 23:00)` with 20–21°C band; night uses the 20°C floor. Shows sampled/missing slots and below/above-band counts among observed slots only. Slot counts include partial edge slots and handle London DST. They are not durations or occupancy estimates. |
-| Aldora | `zigbee` device `aldora_temp_humid` gives observed sensor context only. Feedback includes the latest valid room reading no more than 30 minutes **before or at** observation time, if any. No feedback does not mean comfort. |
+| Aldora | `zigbee` device `aldora_temp_humid` gives observed sensor context only. Feedback includes the latest valid room reading no more than 30 minutes **before or at** observation time, if any. No feedback means no complaint recorded, not confirmed comfort. |
 
-Temperature summaries use finite readings in broad plausibility bounds (rooms 0–50°C, outside −50–60°C); flow uses 0–3000 L/h. Compare like weather and time-of-day with adequate source coverage and review DHW and carryover before drawing conclusions. This is an observational trial, not a weather-normalised savings estimate, automated safety gate, or causal claim.
+Temperature summaries use finite readings in broad plausibility bounds (rooms 0–50°C, outside −50–60°C excluding nonzero float32 subnormals); flow uses 0–3000 L/h. Compare like weather and time-of-day with adequate source coverage and review DHW and carryover before drawing conclusions. This is an observational trial, not a weather-normalised savings estimate, automated safety gate, or causal claim.
 
 ## Disposable verification
 
