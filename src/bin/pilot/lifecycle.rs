@@ -196,8 +196,17 @@ impl Ledger for PgLedger<'_> {
     }
 }
 
+// One missing bus reply during a seven-day timer scan is common. Repeat
+// only the forced read, never an acknowledged value, write or POST. The
+// enclosing period check still rejects the entire batch when it expires.
+fn read_fixed(config: &Config, reg: &'static str) -> Result<String> {
+    ebusd_read(config, "700", reg)
+        .or_else(|_| ebusd_read(config, "700", reg))
+        .with_context(|| format!("read {reg}"))
+}
+
 fn verify_number(config: &Config, reg: &'static str, expected: f64) -> Result<()> {
-    let value = ebusd_read(config, "700", reg).with_context(|| format!("read {reg}"))?;
+    let value = read_fixed(config, reg)?;
     ensure!(
         value
             .parse::<f64>()
@@ -208,7 +217,7 @@ fn verify_number(config: &Config, reg: &'static str, expected: f64) -> Result<()
 }
 
 fn verify_text(config: &Config, reg: &'static str, expected: &str) -> Result<()> {
-    let value = ebusd_read(config, "700", reg).with_context(|| format!("read {reg}"))?;
+    let value = read_fixed(config, reg)?;
     ensure!(
         value == expected,
         "verify {reg}: expected {expected}, got {value:?}"
@@ -736,6 +745,24 @@ mod tests {
             temperature: 20.5,
             time: Utc::now(),
         }
+    }
+
+    #[test]
+    fn transient_timer_timeout_can_verify_but_mismatch_is_final() {
+        let ledger = FakeLedger::new(PeriodMode::Vaillant);
+        let reg = "HwcTimer_Monday";
+        let read = "read -f -c 700 HwcTimer_Monday";
+        let (service, peer) = ledger.service(
+            Mode::Disabled,
+            vec![
+                (read, "ERR: read timeout"),
+                (read, FIXED_DHW_TIMER),
+                (read, "wrong timer"),
+            ],
+        );
+        verify_text(&service.config, reg, FIXED_DHW_TIMER).unwrap();
+        assert!(verify_text(&service.config, reg, FIXED_DHW_TIMER).is_err());
+        peer.join().unwrap();
     }
 
     #[test]

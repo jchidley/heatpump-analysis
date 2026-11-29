@@ -45,7 +45,7 @@ When `target_flow_c` is `None`, the inner loop does nothing. This covers inhibit
 
 The service starts passive and does not resume an adaptive period on its own. Recovery of an unfinished physical hand-back is not activation.
 
-On explicit adaptive start, verify baseline and fixed DHW settings, then establish the initial heating curve, minimum flow 19°C and zone night (setpoint 19°C) with forced read-backs. Neither the trial nor its recovery may write DHW. On hand-back, verify/restore only heating curve 0.55, minimum flow 20°C and zone auto. Incomplete hand-back is not success.
+On explicit adaptive start, verify baseline and fixed DHW settings, then establish the initial heating curve, minimum flow 19°C and zone night (setpoint 19°C) with forced read-backs. Neither the trial nor its recovery may write DHW. On hand-back, verify/restore only heating curve 0.55, minimum flow 20°C and zone auto. Incomplete hand-back is not success. A missing fixed-setting reply gets one fresh forced read, but an observed mismatch is final. The complete verification sample still has to be fresh.
 
 ## Modes
 
