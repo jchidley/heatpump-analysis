@@ -23,6 +23,13 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
+#[path = "pilot/lifecycle.rs"]
+mod lifecycle;
+#[path = "pilot/preview.rs"]
+mod preview;
+
+use lifecycle::{recover_if_needed, Handback};
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -421,6 +428,8 @@ fn should_defer_outer_curve_reset(
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
+    HeatingTrial,
+    // Legacy state-file modes are decoded only for startup recovery.
     Occupied,
     ShortAbsence,
     AwayUntil,
@@ -435,6 +444,12 @@ struct RuntimeState {
     needs_handback: bool,
     #[serde(default)]
     verified_at: Option<DateTime<Utc>>,
+    /// Last durable evidence for conservatively ending a trial after a crash.
+    #[serde(default)]
+    trial_checkpoint_at: Option<DateTime<Utc>>,
+    /// Written before handback, and kept until the SQL close is acknowledged.
+    #[serde(default)]
+    pending_ledger_close: Option<lifecycle::Cutoff>,
     /// Never trusted across a restart or a mode transition.
     #[serde(skip)]
     target_deadline: Option<Instant>,
@@ -447,7 +462,7 @@ struct RuntimeState {
     /// Last outside temp used for model calculation
     #[serde(default)]
     last_calc_outside_c: Option<f64>,
-    /// True when Z1OpMode=off for coast (needs restore to night before heating)
+    /// Legacy coast recovery marker; a heating trial never sets it.
     #[serde(default)]
     heating_off: bool,
 }
@@ -458,6 +473,8 @@ impl Default for RuntimeState {
             mode: Mode::Disabled,
             needs_handback: false,
             verified_at: None,
+            trial_checkpoint_at: None,
+            pending_ledger_close: None,
             target_deadline: None,
             away_until: None,
             last_reason: "default startup".to_string(),
@@ -470,7 +487,7 @@ impl Default for RuntimeState {
 
 impl Mode {
     fn is_active(self) -> bool {
-        matches!(self, Self::Occupied | Self::ShortAbsence | Self::AwayUntil)
+        self == Self::HeatingTrial
     }
 }
 
@@ -490,7 +507,11 @@ impl RuntimeState {
     }
 
     fn recovery_required(&self) -> bool {
-        self.needs_handback || self.mode.is_active() || self.heating_off
+        self.needs_handback
+            || !matches!(self.mode, Mode::Disabled | Mode::MonitorOnly)
+            || self.heating_off
+            || self.trial_checkpoint_at.is_some()
+            || self.pending_ledger_close.is_some()
     }
 }
 
@@ -501,6 +522,7 @@ struct StatusResponse {
     last_reason: String,
     target_flow_c: Option<f64>,
     handback_pending: bool,
+    ledger_close_pending: bool,
     verified_at: Option<DateTime<Utc>>,
     write_scope: &'static str,
 }
@@ -512,7 +534,11 @@ impl From<&RuntimeState> for StatusResponse {
             away_until: state.away_until,
             last_reason: state.last_reason.clone(),
             target_flow_c: state.inner_target(Instant::now()),
-            handback_pending: !state.mode.is_active() && state.recovery_required(),
+            handback_pending: !state.mode.is_active()
+                && (state.needs_handback
+                    || state.heating_off
+                    || !matches!(state.mode, Mode::Disabled | Mode::MonitorOnly)),
+            ledger_close_pending: state.pending_ledger_close.is_some(),
             verified_at: state.verified_at,
             write_scope: "heating_only",
         }
@@ -558,11 +584,6 @@ struct StatusDhw {
     target_c: f64,
     trigger_c: f64,
     likely_active: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct AwayRequest {
-    return_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -653,7 +674,10 @@ fn decision_write_row(entry: &DecisionLog) -> DecisionWriteRow {
             .ts
             .with_nanosecond(0)
             .expect("truncate decision timestamp to whole seconds"),
-        mode: format!("{:?}", entry.mode).to_lowercase(),
+        mode: match entry.mode {
+            Mode::HeatingTrial => "heating_trial".to_string(),
+            mode => format!("{mode:?}").to_lowercase(),
+        },
         action: entry.action.replace(' ', "_"),
         tariff: entry.tariff_period.replace(' ', "_"),
         leather_temp_c: entry.leather_temp_c,
@@ -792,7 +816,7 @@ fn lock_controller(config: &Config) -> Result<File> {
         .open(&path)?;
     file.try_lock().with_context(|| {
         format!(
-            "cannot acquire {}: for a running service use POST /mode/disabled",
+            "cannot acquire {}: for a running service use POST /handback",
             path.display()
         )
     })?;
@@ -923,7 +947,6 @@ mod ebus {
     pub(super) enum ZoneMode {
         Auto,
         Night,
-        Off,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -951,7 +974,6 @@ mod ebus {
                     match mode {
                         ZoneMode::Auto => "auto",
                         ZoneMode::Night => "night",
-                        ZoneMode::Off => "off",
                     }
                     .into(),
                 ),
@@ -1235,29 +1257,33 @@ impl RoomSample {
 fn control_room_sample(config: &Config) -> Result<RoomSample> {
     let topic = &config.topics.leather_temp;
     let route = latest_topic_pg_route(topic).context("unsupported Leather topic")?;
-    let conninfo = resolve_postgres_conninfo(config)?;
-    let mut pg = pg_client(&conninfo)?;
     let cutoff = Utc::now() - chrono::TimeDelta::from_std(ROOM_MAX_AGE)?;
     // Do not skip a latest NULL/invalid sample in favour of an older one.
-    let row = match route {
-        LatestTopicPgRoute::ZigbeeTemperature { device } => pg.query_opt(
-            "SELECT time, temperature FROM zigbee WHERE device = $1 AND time >= $2
-             ORDER BY time DESC, (temperature IS NULL) DESC LIMIT 1",
-            &[&device, &cutoff],
-        ),
-        LatestTopicPgRoute::EmonthColumn { column } => {
-            let column = quoted_identifier(column);
-            pg.query_opt(
-                &format!(
-                    "SELECT time, {column} FROM emonth WHERE time >= $1
-                 ORDER BY time DESC, ({column} IS NULL) DESC LIMIT 1"
-                ),
-                &[&cutoff],
-            )
+    let row = lifecycle::bounded_pg(config, |pg| async move {
+        match route {
+            LatestTopicPgRoute::ZigbeeTemperature { device } => {
+                pg.query_opt(
+                    "SELECT time, temperature FROM zigbee WHERE device = $1 AND time >= $2
+                 ORDER BY time DESC, (temperature IS NULL) DESC LIMIT 1",
+                    &[&device, &cutoff],
+                )
+                .await
+            }
+            LatestTopicPgRoute::EmonthColumn { column } => {
+                let column = quoted_identifier(column);
+                pg.query_opt(
+                    &format!(
+                        "SELECT time, {column} FROM emonth WHERE time >= $1
+                         ORDER BY time DESC, ({column} IS NULL) DESC LIMIT 1"
+                    ),
+                    &[&cutoff],
+                )
+                .await
+            }
+            _ => anyhow::bail!("invalid Leather temperature source {topic}"),
         }
-        _ => anyhow::bail!("invalid Leather temperature source {topic}"),
-    }
-    .context("read Leather temperature")?
+        .context("read Leather temperature")
+    })?
     .context("no recent Leather sample")?;
     let sample = RoomSample {
         time: row.try_get(0)?,
@@ -1464,6 +1490,7 @@ fn classify_tariff_period(config: &Config, now: NaiveTime) -> String {
     "standard".to_string()
 }
 
+#[cfg(test)]
 fn hours_until_time(now: NaiveTime, target: NaiveTime) -> f64 {
     let now_minutes = now.hour() as f64 * 60.0 + now.minute() as f64;
     let target_minutes = target.hour() as f64 * 60.0 + target.minute() as f64;
@@ -1497,7 +1524,7 @@ fn restore_baseline(config: &Config) -> Result<Vec<String>> {
     Ok(results)
 }
 
-fn reinitialize_ebus(config: &Config) -> Result<Vec<String>> {
+fn reinitialize_ebus(config: &Config, deadline: Instant) -> Result<Vec<String>> {
     // Set the zone mode last, after the safe initial curve and flow floor.
     [
         Setting::Curve(config.baseline.hc1_heat_curve),
@@ -1505,7 +1532,7 @@ fn reinitialize_ebus(config: &Config) -> Result<Vec<String>> {
         Setting::Zone(ZoneMode::Night),
     ]
     .into_iter()
-    .map(|setting| setting.ensure(config))
+    .map(|setting| setting.ensure_before(config, Some(deadline)))
     .collect()
 }
 
@@ -1671,12 +1698,7 @@ fn calculate_required_curve_for_target(
 }
 
 /// Overnight target is the bottom of the comfort band.
-/// Coast is free; once leather reaches this floor the thermal solver
-/// holds it there at minimum flow → minimum electrical input.
 const OVERNIGHT_COMFORT_FLOOR_OFFSET_C: f64 = 0.5;
-/// Deadband for coast→heat transition.  Sensor resolution is 0.1°C;
-/// 0.15°C avoids hunting on sensor noise without wasting coast time.
-const OVERNIGHT_COAST_MARGIN_C: f64 = 0.15;
 const DHW_NORMAL_ELEC_KWH: f64 = 2.4;
 const DHW_ECO_ELEC_KWH: f64 = 1.9;
 
@@ -1700,33 +1722,7 @@ fn overnight_target_leather(model: &ModelConfig, now: NaiveTime) -> f64 {
     }
 
     // Flat overnight target = bottom of comfort band.
-    // Coast mechanism handles T > this (free).  Thermal solver
-    // handles T <= this (minimum flow = minimum electrical input).
     (model.target_leather_c - OVERNIGHT_COMFORT_FLOOR_OFFSET_C).max(model.setpoint_c)
-}
-
-fn should_coast_overnight(
-    model: &ModelConfig,
-    now: NaiveTime,
-    current_leather_c: f64,
-    outside_c: f64,
-    target_leather_c: f64,
-) -> bool {
-    if is_waking_hours(model, now) {
-        return false;
-    }
-    if outside_c < 2.0 {
-        return false;
-    }
-    if hours_until_time(
-        now,
-        parse_time(&model.waking_start)
-            .unwrap_or_else(|| NaiveTime::from_hms_opt(7, 0, 0).unwrap()),
-    ) <= 0.5
-    {
-        return false;
-    }
-    current_leather_c >= target_leather_c + OVERNIGHT_COAST_MARGIN_C
 }
 
 fn estimate_dhw_event_kwh(hwc_mode: Option<&str>) -> f64 {
@@ -1850,114 +1846,41 @@ fn outer_heating(
     let now_time = now.time();
     let waking = is_waking_hours(&config.model, now_time);
     let mut target = None;
-    let mut model = None;
-    let (action, reason, curve) = match state.mode {
-        Mode::Occupied => {
-            let target_leather = if waking {
-                config.model.target_leather_c
-            } else {
-                overnight_target_leather(&config.model, now_time)
-            };
-            if should_coast_overnight(
-                &config.model,
-                now_time,
-                leather.temperature,
-                outside,
-                target_leather,
-            ) {
-                if !state.heating_off {
-                    entry.write_results.push(
-                        Setting::Zone(ZoneMode::Off)
-                            .ensure_before(config, Some(sample_deadline))?,
-                    );
-                    state.heating_off = true;
-                }
-                entry.action = "overnight_coast".into();
-                entry.reason = format!(
-                    "trajectory target {target_leather:.1}°C, Leather {:.1}°C, outside {outside:.1}°C",
-                    leather.temperature
-                );
-                return Ok(());
-            }
-
-            let calc = calculate_required_curve_for_target(
-                config,
-                target_leather,
-                outside,
-                live_dt,
-                forecast,
+    let (calc, action, reason, curve) = {
+        let target_leather = if waking {
+            config.model.target_leather_c
+        } else {
+            overnight_target_leather(&config.model, now_time)
+        };
+        let calc =
+            calculate_required_curve_for_target(config, target_leather, outside, live_dt, forecast);
+        let flow = calc
+            .required_flow
+            .context("model supplied no safe target flow")?;
+        let curve = calc
+            .required_curve
+            .filter(|v| valid_curve(*v))
+            .context("model supplied no safe curve")?;
+        if !calc.suppress_inner_flow_chase {
+            target = Some(flow);
+        }
+        let adjust = (curve - current_curve).abs() > config.model.curve_deadband
+            && !should_defer_outer_curve_reset(
+                current_curve,
+                curve,
+                flow,
+                Some(flow_desired),
+                config.model.inner_loop_deadband_c,
             );
-            let flow = calc
-                .required_flow
-                .context("model supplied no safe target flow")?;
-            let curve = calc
-                .required_curve
-                .filter(|v| valid_curve(*v))
-                .context("model supplied no safe curve")?;
-            if !calc.suppress_inner_flow_chase {
-                target = Some(flow);
-            }
-            let adjust = (curve - current_curve).abs() > config.model.curve_deadband
-                && !should_defer_outer_curve_reset(
-                    current_curve,
-                    curve,
-                    flow,
-                    Some(flow_desired),
-                    config.model.inner_loop_deadband_c,
-                );
-            let reason = calc.reason.clone();
-            model = Some(calc);
-            let action = if !adjust {
-                "hold"
-            } else if waking {
-                "daytime_model"
-            } else {
-                "overnight_model"
-            };
-            (action, reason, adjust.then_some(curve))
-        }
-        Mode::ShortAbsence => (
-            "short_absence_setback",
-            "short absence cost bias".into(),
-            Some(round2((current_curve - 0.10).max(CURVE_FLOOR))),
-        ),
-        Mode::AwayUntil => {
-            let hours = (state.away_until.context("missing away return")? - Utc::now())
-                .num_seconds() as f64
-                / 3600.0;
-            ensure!(hours > 0.0, "away return elapsed");
-            let (curve, reason) = if hours > 20.0 {
-                (0.30, "deep away setback".into())
-            } else if hours > 6.0 {
-                (0.45, "away warm-up stage 1".into())
-            } else {
-                let calc = calculate_required_curve_for_target(
-                    config,
-                    config.model.target_leather_c,
-                    outside,
-                    live_dt,
-                    forecast,
-                );
-                let flow = calc
-                    .required_flow
-                    .context("model supplied no safe away target flow")?;
-                if !calc.suppress_inner_flow_chase {
-                    target = Some(flow);
-                }
-                let curve = calc
-                    .required_curve
-                    .context("model supplied no safe away curve")?;
-                let reason = calc.reason.clone();
-                model = Some(calc);
-                (curve, reason)
-            };
-            (
-                "away_control",
-                format!("{reason} ({hours:.1}h to return)"),
-                Some(curve),
-            )
-        }
-        _ => unreachable!("passive outer heating call"),
+        let reason = calc.reason.clone();
+        let action = if !adjust {
+            "hold"
+        } else if waking {
+            "daytime_model"
+        } else {
+            "overnight_model"
+        };
+        (calc, action, reason, adjust.then_some(curve))
     };
 
     let deadline = acquired_at + room_ttl.min(Duration::from_secs(config.control_every_seconds));
@@ -1965,12 +1888,6 @@ fn outer_heating(
         Instant::now() < deadline && sample.started.elapsed() < SAMPLE_MAX_AGE,
         "outer inputs expired before write"
     );
-    if state.heating_off {
-        entry
-            .write_results
-            .push(Setting::Zone(ZoneMode::Night).ensure_before(config, Some(sample_deadline))?);
-        state.heating_off = false;
-    }
     if let Some(curve) = curve {
         ensure!(
             Instant::now() < deadline && sample.started.elapsed() < SAMPLE_MAX_AGE,
@@ -1984,13 +1901,11 @@ fn outer_heating(
             warn!("outer: curve {curve:.2} exceeds warning threshold {CURVE_WARN_THRESHOLD:.2}");
         }
     }
-    if let Some(calc) = model {
-        entry.forecast_outside_c = calc.forecast_outside_c;
-        entry.forecast_solar_w_m2 = calc.forecast_solar_w_m2;
-        entry.model_required_mwt = calc.required_mwt;
-        entry.model_required_flow = calc.required_flow;
-        entry.model_required_curve = calc.required_curve;
-    }
+    entry.forecast_outside_c = calc.forecast_outside_c;
+    entry.forecast_solar_w_m2 = calc.forecast_solar_w_m2;
+    entry.model_required_mwt = calc.required_mwt;
+    entry.model_required_flow = calc.required_flow;
+    entry.model_required_curve = calc.required_curve;
     state.target_flow_c = target;
     state.target_deadline = target.map(|_| deadline);
     state.last_calc_outside_c = entry.forecast_outside_c;
@@ -2012,8 +1927,12 @@ fn run_outer_cycle(
             return Ok(());
         }
         if !state.mode.is_active() && state.recovery_required() {
-            let mode = state.mode;
-            handback(config, &mut state, mode, "retrying unverified handback")?;
+            recover_if_needed(
+                config,
+                &mut state,
+                Handback::Recovery,
+                "retrying unverified handback",
+            )?;
         }
         let forecast = if state.mode.is_active() {
             get_forecast_for_hour(client, config, forecast_cache, Local::now().naive_local())
@@ -2062,22 +1981,20 @@ fn run_outer_cycle(
         if state.mode.is_active() && !service.stopping.load(Ordering::Acquire) {
             // Startup/activation verified our ownership. Re-check the mode before
             // a periodic decision so manual intervention doesn't get ignored.
-            let zone = if state.heating_off {
-                ZoneMode::Off
-            } else {
-                ZoneMode::Night
-            };
-            let result = Setting::Zone(zone).verify(config).and_then(|()| {
-                outer_heating(
-                    config,
-                    &mut state,
-                    &sample,
-                    leather.as_ref().ok().copied(),
-                    forecast.as_ref(),
-                    now,
-                    &mut entry,
-                )
-            });
+            let result = Setting::Zone(ZoneMode::Night)
+                .verify(config)
+                .and_then(|()| {
+                    lifecycle::note_verified_trial(config, &mut state)?;
+                    outer_heating(
+                        config,
+                        &mut state,
+                        &sample,
+                        leather.as_ref().ok().copied(),
+                        forecast.as_ref(),
+                        now,
+                        &mut entry,
+                    )
+                });
             if let Err(error) = result {
                 let reason = format!("outer control suspended: {error:#}");
                 error!("{reason}; Leather query: {:?}", leather.as_ref().err());
@@ -2149,7 +2066,6 @@ fn run_inner_cycle(service: &ServiceState) -> Result<()> {
         || !outside.is_some_and(|v| v <= 17.0)
         || started.elapsed() >= SAMPLE_MAX_AGE
         || state.inner_target(Instant::now()).is_none()
-        || state.away_until.is_some_and(|t| t <= Utc::now())
         || service.stopping.load(Ordering::Acquire)
     {
         state.clear_target();
@@ -2346,54 +2262,6 @@ fn build_status_snapshot(config: &Config, runtime: RuntimeState) -> StatusSnapsh
     }
 }
 
-fn handback(
-    config: &Config,
-    state: &mut RuntimeState,
-    mode: Mode,
-    reason: &str,
-) -> Result<Vec<String>> {
-    debug_assert!(!mode.is_active());
-    state.mode = mode;
-    state.away_until = None;
-    state.clear_target();
-    state.verified_at = None;
-    state.needs_handback = true;
-    state.last_reason = format!("{reason}; handback pending");
-
-    // Stop adaptive control in memory even if local persistence fails. Still
-    // try to hand back physical control and never report a partial success.
-    let marker = save_runtime_state(&config.state_file, state);
-    let results = match restore_baseline(config) {
-        Ok(results) => results,
-        Err(error) => {
-            state.last_reason = format!("{reason}; {error:#}");
-            let _ = save_runtime_state(&config.state_file, state);
-            return Err(error).context("heating handback remains pending");
-        }
-    };
-    marker.context("save pending handback marker")?;
-    let mut verified = state.clone();
-    verified.needs_handback = false;
-    verified.heating_off = false;
-    verified.verified_at = Some(Utc::now());
-    verified.last_reason = reason.into();
-    save_runtime_state(&config.state_file, &verified).context("persist verified handback")?;
-    *state = verified;
-    Ok(results)
-}
-
-fn recover_if_needed(
-    config: &Config,
-    state: &mut RuntimeState,
-    reason: &str,
-) -> Result<Vec<String>> {
-    if state.recovery_required() {
-        handback(config, state, Mode::Disabled, reason)
-    } else {
-        Ok(Vec::new())
-    }
-}
-
 fn validate_baseline(config: &Config) -> Result<()> {
     ensure!(
         config.baseline.z1_op_mode == "auto",
@@ -2431,120 +2299,6 @@ fn validate_control_config(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn activate(
-    config: &Config,
-    state: &mut RuntimeState,
-    mode: Mode,
-    away_until: Option<DateTime<Utc>>,
-    reason: &str,
-) -> Result<Vec<String>> {
-    let was_active = state.mode.is_active();
-    // Durably record physical ownership before the first actuator write.
-    if !was_active {
-        let mut pending = state.clone();
-        pending.needs_handback = true;
-        pending.verified_at = None;
-        pending.clear_target();
-        save_runtime_state(&config.state_file, &pending).context("arm heating recovery")?;
-        *state = pending;
-    }
-
-    let mut finish = || -> Result<Vec<String>> {
-        let results = if !was_active {
-            reinitialize_ebus(config)?
-        } else {
-            let mut verified = Vec::new();
-            Setting::MinFlow(MinFlow::Adaptive).verify(config)?;
-            let curve = parse_f64(ebusd_read(config, "700", "Hc1HeatCurve"))
-                .filter(|v| valid_curve(*v))
-                .context("missing or invalid heating curve")?;
-            verified.push(format!("Hc1HeatCurve={curve:.2} (verified)"));
-            verified.push(Setting::Zone(ZoneMode::Night).ensure(config)?);
-            verified
-        };
-        ensure!(
-            away_until.is_none_or(|t| t > Utc::now()),
-            "away return elapsed during activation"
-        );
-        let mut verified = state.clone();
-        verified.mode = mode;
-        verified.away_until = away_until;
-        verified.heating_off = false;
-        verified.clear_target();
-        verified.verified_at = Some(Utc::now());
-        verified.last_reason = reason.into();
-        save_runtime_state(&config.state_file, &verified).context("persist verified activation")?;
-        *state = verified;
-        Ok(results)
-    };
-    match finish() {
-        Ok(results) => Ok(results),
-        Err(error) => match handback(config, state, Mode::Disabled, "activation failed") {
-            Ok(_) => Err(error).context("activation failed; heating returned to Vaillant"),
-            Err(recovery) => Err(error).context(format!("activation failed; {recovery:#}")),
-        },
-    }
-}
-
-fn set_mode(
-    service: &ServiceState,
-    state: &mut RuntimeState,
-    mode: Mode,
-    away_until: Option<DateTime<Utc>>,
-    reason: &str,
-) -> Result<Vec<String>> {
-    ensure!(
-        !service.stopping.load(Ordering::Acquire),
-        "controller is stopping"
-    );
-    let config = &service.config;
-    if !mode.is_active() {
-        return handback(config, state, mode, reason);
-    }
-    ensure!(
-        Instant::now() >= service.ready_at,
-        "startup grace still in effect"
-    );
-    ensure!(
-        state.mode.is_active() || !state.recovery_required(),
-        "complete heating handback before activation"
-    );
-    ensure!(
-        away_until.is_none_or(|t| t > Utc::now()),
-        "away return elapsed while queued"
-    );
-    let room =
-        control_room_sample(config).context("activation requires fresh Leather temperature")?;
-    let outside =
-        outside_temperature(config).context("activation requires valid outdoor temperature")?;
-    ensure!(outside <= 17.0, "outdoors above adaptive heating limit");
-    let max_flow = parse_f64(ebusd_read(config, "700", "Hc1MaxFlowTempDesired"));
-    ensure!(
-        max_flow.is_some_and(|v| (19.0..=45.0).contains(&v)),
-        "activation requires a verified VRC 700 max heating flow of at most 45°C"
-    );
-    let night_setpoint = parse_f64(ebusd_read(config, "700", "Z1NightTemp"));
-    ensure!(
-        night_setpoint == Some(config.model.setpoint_c),
-        "activation requires VRC 700 Z1NightTemp={}°C",
-        config.model.setpoint_c
-    );
-    let status = control_status(config)?;
-    ensure!(
-        heating_status(Some(&status)),
-        "heat pump is busy or status is unknown: {status:?}"
-    );
-    ensure!(
-        room.remaining(Utc::now()).is_some(),
-        "Leather sample expired before activation"
-    );
-    ensure!(
-        !service.stopping.load(Ordering::Acquire),
-        "controller is stopping"
-    );
-    activate(config, state, mode, away_until, reason)
-}
-
 async fn api_status(State(service): State<ServiceState>) -> impl IntoResponse {
     match tokio::task::spawn_blocking(move || {
         StatusResponse::from(&*service.runtime.lock().unwrap())
@@ -2556,90 +2310,14 @@ async fn api_status(State(service): State<ServiceState>) -> impl IntoResponse {
     }
 }
 
-async fn change_mode(
-    service: ServiceState,
-    mode: Mode,
-    away_until: Option<DateTime<Utc>>,
-    reason: &'static str,
-) -> impl IntoResponse {
-    if mode == Mode::AwayUntil && !away_until.is_some_and(|time| time > Utc::now()) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "ok": false, "error": "return_at must be in the future",
-            })),
-        );
-    }
-    tokio::task::spawn_blocking(move || {
-        let mut state = service.runtime.lock().unwrap();
-        let result = set_mode(&service, &mut state, mode, away_until, reason);
-        let mut response = serde_json::json!(StatusResponse::from(&*state));
-        match result {
-            Ok(registers) => {
-                response["ok"] = true.into();
-                response["verified"] = serde_json::json!(registers);
-                response["action"] = if mode.is_active() {
-                    "activated"
-                } else {
-                    "handed_back"
-                }
-                .into();
-                if !mode.is_active() {
-                    response["restored"] = response["verified"].clone();
-                }
-                if let Some(return_at) = away_until {
-                    response["return_at"] = serde_json::json!(return_at);
-                }
-                (StatusCode::OK, Json(response))
-            }
-            Err(error) => {
-                error!("{error:#}");
-                response["ok"] = false.into();
-                response["error"] = format!("{error:#}").into();
-                (StatusCode::SERVICE_UNAVAILABLE, Json(response))
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": "mode transition failed"})),
-        )
-    })
-}
-
-async fn api_mode_occupied(State(state): State<ServiceState>) -> impl IntoResponse {
-    change_mode(state, Mode::Occupied, None, "HTTP occupied").await
-}
-
-async fn api_mode_short_absence(State(state): State<ServiceState>) -> impl IntoResponse {
-    change_mode(state, Mode::ShortAbsence, None, "HTTP short_absence").await
-}
-
-async fn api_mode_disabled(State(state): State<ServiceState>) -> impl IntoResponse {
-    change_mode(state, Mode::Disabled, None, "HTTP disabled").await
-}
-
-async fn api_mode_monitor_only(State(state): State<ServiceState>) -> impl IntoResponse {
-    change_mode(state, Mode::MonitorOnly, None, "HTTP monitor_only").await
-}
-
-async fn api_mode_away(
-    State(state): State<ServiceState>,
-    Json(body): Json<AwayRequest>,
-) -> impl IntoResponse {
-    change_mode(
-        state,
-        Mode::AwayUntil,
-        Some(body.return_at),
-        "HTTP away_until",
+async fn api_legacy_mode_unavailable() -> impl IntoResponse {
+    (
+        StatusCode::GONE,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "Legacy modes are unavailable; use POST /mode/heating_trial or POST /handback.",
+        })),
     )
-    .await
-}
-
-async fn api_kill(State(state): State<ServiceState>) -> impl IntoResponse {
-    change_mode(state, Mode::Disabled, None, "HTTP kill / heating handback").await
 }
 
 #[cfg(test)]
@@ -2703,9 +2381,10 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
-    fn test_service_state(mode: Mode) -> ServiceState {
+    pub(super) fn test_service_state(mode: Mode) -> ServiceState {
         let mut config = test_config();
         config.state_file = temp_state_file(match mode {
+            Mode::HeatingTrial => "heating_trial",
             Mode::Occupied => "occupied",
             Mode::ShortAbsence => "short_absence",
             Mode::AwayUntil => "away_until",
@@ -2732,7 +2411,7 @@ mod tests {
         ebus_script_with_hook(script, |_| {})
     }
 
-    fn ebus_script_with_hook(
+    pub(super) fn ebus_script_with_hook(
         script: Vec<(&'static str, &'static str)>,
         mut before_reply: impl FnMut(&str) + Send + 'static,
     ) -> (u16, thread::JoinHandle<()>) {
@@ -2767,7 +2446,7 @@ mod tests {
         (port, worker)
     }
 
-    const BASELINE_READS: [(&str, &str); 3] = [
+    pub(super) const BASELINE_READS: [(&str, &str); 3] = [
         ("read -f -c 700 Hc1HeatCurve", "0.55000001\n\n"),
         ("read -f -c 700 Hc1MinFlowTempDesired", "20.0\n\n"),
         ("read -f -c 700 Z1OpMode", "auto\n\n"),
@@ -2784,155 +2463,22 @@ mod tests {
     }
 
     #[test]
-    fn handback_is_heating_only_and_idempotent_even_after_kill() {
-        let mut script = vec![
-            ("read -f -c 700 Hc1HeatCurve", "0.73"),
-            ("write -c 700 Hc1HeatCurve 0.55", "done"),
-            BASELINE_READS[0],
-            ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
-            ("write -c 700 Hc1MinFlowTempDesired 20", "done\n"),
-            BASELINE_READS[1],
-            ("read -f -c 700 Z1OpMode", "off"),
-            ("write -c 700 Z1OpMode auto", "done\n"),
-            BASELINE_READS[2],
-        ];
-        script.extend(BASELINE_READS); // repeated disable must read, not write
-        let (service, peer) = script_service(Mode::Occupied, script);
-        let mut state = service.runtime.lock().unwrap();
-        state.heating_off = true;
-        state.target_flow_c = Some(32.0);
-        state.target_deadline = Some(Instant::now() + Duration::from_secs(60));
-        for reason in ["kill", "repeat kill"] {
-            let result = set_mode(&service, &mut state, Mode::Disabled, None, reason).unwrap();
-            assert_eq!(result.len(), 3);
-            assert!(!state.recovery_required());
-            assert!(state.verified_at.is_some());
-            assert!(state.target_flow_c.is_none());
-            assert_eq!(
-                load_runtime_state(&service.config.state_file).unwrap().mode,
-                Mode::Disabled
-            );
-        }
-        peer.join().unwrap();
-        fs::remove_file(&service.config.state_file).unwrap();
-    }
-
-    #[test]
-    fn handback_rejects_err_empty_and_wrong_readback_and_keeps_recovery_armed() {
-        for (ack, readback) in [("ERR: failed", None), ("", None), ("done", Some("night"))] {
-            let mut script = BASELINE_READS[..2].to_vec();
-            script.extend([
-                ("read -f -c 700 Z1OpMode", "night"),
-                ("write -c 700 Z1OpMode auto", ack),
-            ]);
-            if let Some(actual) = readback {
-                script.push(("read -f -c 700 Z1OpMode", actual));
-            }
-            script.extend(BASELINE_READS);
-            let (service, peer) = script_service(Mode::Occupied, script);
-            let mut state = service.runtime.lock().unwrap();
-            assert!(handback(&service.config, &mut state, Mode::Disabled, "test").is_err());
-            let mut saved = load_runtime_state(&service.config.state_file).unwrap();
-            assert_eq!(saved.mode, Mode::Disabled);
-            assert!(saved.recovery_required());
-            assert!(saved.verified_at.is_none());
-            assert_eq!(
-                recover_if_needed(&service.config, &mut saved, "post-exit retry")
-                    .unwrap()
-                    .len(),
-                3
-            );
-            assert!(!saved.recovery_required());
-            peer.join().unwrap();
-            fs::remove_file(&service.config.state_file).unwrap();
-        }
-    }
-
-    #[test]
-    fn verified_activation_arms_recovery_and_clears_previous_target() {
-        let (service, peer) = script_service(
-            Mode::MonitorOnly,
-            vec![
-                BASELINE_READS[0],
-                BASELINE_READS[1],
-                ("write -c 700 Hc1MinFlowTempDesired 19", "done"),
-                ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
-                BASELINE_READS[2],
-                ("write -c 700 Z1OpMode night", "done"),
-                ("read -f -c 700 Z1OpMode", "night"),
-            ],
-        );
-        let mut state = service.runtime.lock().unwrap();
-        state.target_flow_c = Some(35.0);
-        state.target_deadline = Some(Instant::now() + Duration::from_secs(60));
-        activate(
-            &service.config,
-            &mut state,
-            Mode::Occupied,
-            None,
-            "explicit",
-        )
-        .unwrap();
-        assert_eq!(state.mode, Mode::Occupied);
-        assert!(state.needs_handback);
-        assert!(state.verified_at.is_some());
-        let saved = load_runtime_state(&service.config.state_file).unwrap();
-        assert!(saved.recovery_required() && saved.target_flow_c.is_none());
-        peer.join().unwrap();
-        fs::remove_file(&service.config.state_file).unwrap();
-    }
-
-    #[test]
-    fn activation_failure_never_publishes_active_and_rolls_back_heating() {
-        let (service, peer) = script_service(
-            Mode::Disabled,
-            vec![
-                BASELINE_READS[0],
-                BASELINE_READS[1],
-                ("write -c 700 Hc1MinFlowTempDesired 19", "done"),
-                ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
-                BASELINE_READS[2],
-                ("write -c 700 Z1OpMode night", "done"),
-                BASELINE_READS[2], // mismatched activation readback
-                BASELINE_READS[0],
-                ("read -f -c 700 Hc1MinFlowTempDesired", "19"),
-                ("write -c 700 Hc1MinFlowTempDesired 20", "done"),
-                BASELINE_READS[1],
-                BASELINE_READS[2],
-            ],
-        );
-        let mut state = service.runtime.lock().unwrap();
-        assert!(activate(
-            &service.config,
-            &mut state,
-            Mode::Occupied,
-            None,
-            "explicit"
-        )
-        .is_err());
-        assert_eq!(state.mode, Mode::Disabled);
-        assert!(!state.recovery_required());
-        assert_eq!(
-            load_runtime_state(&service.config.state_file).unwrap().mode,
-            Mode::Disabled
-        );
-        peer.join().unwrap();
-        fs::remove_file(&service.config.state_file).unwrap();
-    }
-
-    #[test]
     fn clean_startup_and_post_exit_do_not_touch_ebus() {
         let service = test_service_state(Mode::Disabled);
         let mut state = load_runtime_state(&service.config.state_file).unwrap();
         assert_eq!(state.mode, Mode::Disabled);
-        assert!(recover_if_needed(&service.config, &mut state, "startup")
-            .unwrap()
-            .is_empty());
+        assert!(
+            recover_if_needed(&service.config, &mut state, Handback::Recovery, "startup")
+                .unwrap()
+                .is_empty()
+        );
         assert!(!service.config.state_file.exists());
         state.mode = Mode::MonitorOnly;
-        assert!(recover_if_needed(&service.config, &mut state, "post exit")
-            .unwrap()
-            .is_empty());
+        assert!(
+            recover_if_needed(&service.config, &mut state, Handback::Recovery, "post exit")
+                .unwrap()
+                .is_empty()
+        );
         assert!(!service.config.state_file.exists());
     }
 
@@ -2948,7 +2494,7 @@ mod tests {
 
     #[test]
     fn old_or_invalid_inner_targets_are_never_used() {
-        let service = test_service_state(Mode::Occupied);
+        let service = test_service_state(Mode::HeatingTrial);
         let path = &service.config.state_file;
         for (target, deadline) in [
             (34.0, None),
@@ -3036,19 +2582,15 @@ mod tests {
         peer.join().unwrap();
     }
 
+    // @lat: [[tests#Adaptive heating controller#Overnight trial never turns the zone off]]
     #[test]
-    fn outer_coast_and_recovery_use_only_verified_zone_writes() {
-        let (service, peer) = script_service(
-            Mode::Occupied,
-            vec![
-                ("read -f -c 700 Z1OpMode", "night"),
-                ("write -c 700 Z1OpMode off", "done"),
-                ("read -f -c 700 Z1OpMode", "off"),
-                ("read -f -c 700 Z1OpMode", "off"),
-                ("write -c 700 Z1OpMode night", "done"),
-                ("read -f -c 700 Z1OpMode", "night"),
-            ],
-        );
+    fn overnight_trial_holds_zone_even_above_comfort_floor_and_on_bad_telemetry() {
+        use chrono::TimeZone;
+        let service = test_service_state(Mode::HeatingTrial);
+        let mut config = service.config.clone();
+        // Run the full model without an unrelated curve adjustment.
+        config.model.curve_deadband = 1.0;
+        let mut state = service.runtime.lock().unwrap();
         let mut sample = HeatingSample {
             status: Some("Heating_Compressor_active".into()),
             outside: Some(5.0),
@@ -3058,65 +2600,39 @@ mod tests {
             curve: Some(0.55),
             started: Instant::now(),
         };
-        use chrono::TimeZone;
-        let now = Local
-            .with_ymd_and_hms(2026, 11, 29, 1, 0, 0)
-            .single()
-            .unwrap();
-        let mut state = service.runtime.lock().unwrap();
-        let fresh = RoomSample {
+        let room = RoomSample {
             temperature: 21.0,
             time: Utc::now(),
         };
+        let now = Local.with_ymd_and_hms(2026, 11, 29, 1, 0, 0).unwrap();
         let mut entry = sample_decision_log();
-        let mut config = service.config.clone();
         outer_heating(
             &config,
             &mut state,
             &sample,
-            Some(fresh),
+            Some(room),
             None,
             now,
             &mut entry,
         )
         .unwrap();
-        assert!(state.heating_off && state.target_flow_c.is_none());
+        assert!(entry.write_results.is_empty());
+        assert!(!state.heating_off && state.mode.is_active());
+        assert!(state.inner_target(Instant::now()).is_some());
 
-        sample.status = Some("Warm_Water_Compressor_active".into());
-        outer_heating(&config, &mut state, &sample, None, None, now, &mut entry).unwrap();
-        assert_eq!(entry.action, "hold_busy");
-        sample.status = None;
+        sample.outside = None;
         assert!(outer_heating(
             &config,
             &mut state,
             &sample,
-            Some(fresh),
+            Some(room),
             None,
             now,
             &mut entry
         )
         .is_err());
-        assert!(state.heating_off && state.target_flow_c.is_none());
-
-        // In this case the only adjustment on leaving coast should be the zone.
-        sample.status = Some("Heating_Compressor_active".into());
-        config.model.curve_deadband = 1.0;
-        let below_floor = RoomSample {
-            temperature: 19.0,
-            ..fresh
-        };
-        outer_heating(
-            &config,
-            &mut state,
-            &sample,
-            Some(below_floor),
-            None,
-            now,
-            &mut entry,
-        )
-        .unwrap();
-        assert!(!state.heating_off && state.inner_target(Instant::now()).is_some());
-        peer.join().unwrap();
+        assert!(state.mode.is_active() && state.inner_target(Instant::now()).is_none());
+        assert!(entry.write_results.is_empty());
     }
 
     #[test]
@@ -3135,32 +2651,6 @@ mod tests {
             assert!(Setting::Curve(v).fields().is_err());
         }
         assert_eq!(service.config.baseline.z1_op_mode, "auto");
-    }
-
-    #[tokio::test]
-    async fn kill_http_is_not_a_resume_toggle_and_expired_away_is_rejected() {
-        let (service, peer) = script_service(Mode::Disabled, BASELINE_READS.to_vec());
-        let response = api_kill(State(service.clone())).await.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["mode"], "disabled");
-        assert_eq!(body["write_scope"], "heating_only");
-        assert_eq!(body["handback_pending"], false);
-        let response = api_mode_away(
-            State(service.clone()),
-            Json(AwayRequest {
-                return_at: Utc::now() - chrono::TimeDelta::minutes(1),
-            }),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        peer.join().unwrap();
-        fs::remove_file(&service.config.state_file).unwrap();
     }
 
     #[test]
@@ -3196,8 +2686,9 @@ mod tests {
                 ack.recv_timeout(Duration::from_secs(2)).unwrap();
             }
         });
-        let mut service = test_service_state(Mode::Occupied);
+        let mut service = test_service_state(Mode::HeatingTrial);
         service.config.ebusd_port = port;
+        service.config.postgres.conninfo_env = "_TEST_UNSET_PILOT_LEDGER".into();
         {
             let mut state = service.runtime.lock().unwrap();
             state.target_flow_c = Some(34.0);
@@ -3214,8 +2705,12 @@ mod tests {
         let shutdown = service.clone();
         let stop = thread::spawn(move || {
             let mut state = shutdown.runtime.lock().unwrap();
-            assert!(set_mode(&shutdown, &mut state, Mode::Occupied, None, "late HTTP").is_err());
-            recover_if_needed(&shutdown.config, &mut state, "SIGTERM").unwrap();
+            assert!(lifecycle::start(&shutdown, &mut state).is_err());
+            let err = recover_if_needed(&shutdown.config, &mut state, Handback::Live, "SIGTERM")
+                .err()
+                .expect("ledger unavailable");
+            assert!(format!("{err:#}").contains("pilot ledger unverified"));
+            assert!(!state.needs_handback && state.pending_ledger_close.is_some());
         });
         send_ack.send(()).unwrap();
         inner.join().unwrap();
@@ -3247,39 +2742,6 @@ mod tests {
         // Waking: steps to midband target
         let wake = overnight_target_leather(&config.model, waking);
         assert!((wake - config.model.target_leather_c).abs() < 0.01);
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Overnight coast requires mild weather and headroom above the floor]]
-    #[test]
-    fn coast_only_when_above_floor_and_not_cold() {
-        let config = test_config();
-        let now = NaiveTime::from_hms_opt(1, 0, 0).unwrap();
-        let target = overnight_target_leather(&config.model, now);
-
-        // Above target + margin, mild outside => coast
-        assert!(should_coast_overnight(
-            &config.model,
-            now,
-            target + OVERNIGHT_COAST_MARGIN_C + 0.2,
-            6.0,
-            target,
-        ));
-        // Above target + margin, freezing => no coast (cold protection)
-        assert!(!should_coast_overnight(
-            &config.model,
-            now,
-            target + OVERNIGHT_COAST_MARGIN_C + 0.2,
-            1.0,
-            target,
-        ));
-        // Below target + margin => no coast (need to heat)
-        assert!(!should_coast_overnight(
-            &config.model,
-            now,
-            target + OVERNIGHT_COAST_MARGIN_C - 0.05,
-            6.0,
-            target,
-        ));
     }
 
     // @lat: [[tests#Adaptive heating controller#Warm-end curve fallback uses the baseline seed]]
@@ -3468,29 +2930,6 @@ mod tests {
         assert!(within_window(
             NaiveTime::from_hms_opt(22, 30, 0).unwrap(),
             &window
-        ));
-    }
-
-    // @lat: [[tests#Adaptive heating controller#Overnight coast guard near waking]]
-    #[test]
-    fn overnight_coast_guard_stops_at_half_hour_prewake_boundary() {
-        let config = test_config();
-        let target =
-            overnight_target_leather(&config.model, NaiveTime::from_hms_opt(1, 0, 0).unwrap());
-
-        assert!(should_coast_overnight(
-            &config.model,
-            NaiveTime::from_hms_opt(6, 29, 0).unwrap(),
-            target + OVERNIGHT_COAST_MARGIN_C,
-            6.0,
-            target,
-        ));
-        assert!(!should_coast_overnight(
-            &config.model,
-            NaiveTime::from_hms_opt(6, 30, 0).unwrap(),
-            target + OVERNIGHT_COAST_MARGIN_C,
-            6.0,
-            target,
         ));
     }
 
@@ -4287,20 +3726,27 @@ async fn main() -> Result<()> {
 
     match command {
         Commands::RestoreBaseline | Commands::RecoverBaseline => {
-            let mut state = load_runtime_state(&config.state_file)?;
-            let results = if matches!(command, Commands::RestoreBaseline) {
-                handback(&config, &mut state, Mode::Disabled, "CLI heating handback")?
-            } else {
-                recover_if_needed(&config, &mut state, "post-exit heating recovery")?
-            };
-            if !results.is_empty() {
-                for line in results {
-                    println!("{line}");
+            let force = matches!(command, Commands::RestoreBaseline);
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut state = load_runtime_state(&config.state_file)?;
+                if force || state.recovery_required() {
+                    let verified = lifecycle::handback(
+                        &config,
+                        &mut state,
+                        Handback::Recovery,
+                        "CLI heating handback",
+                    )?;
+                    for line in verified.registers {
+                        println!("{line}");
+                    }
+                    if let Some(verified_at) = state.verified_at {
+                        println!("vaillant_period_verified_at={verified_at}");
+                    }
                 }
-                if let Some(verified_at) = state.verified_at {
-                    println!("heating_baseline_verified_at={verified_at}");
-                }
-            }
+                Ok(())
+            })
+            .await
+            .context("join CLI heating handback")??;
             return Ok(());
         }
         Commands::Status { human } => {
@@ -4318,6 +3764,7 @@ async fn main() -> Result<()> {
                 let status = StatusResponse::from(&snapshot.runtime);
                 println!("write_scope: {}", status.write_scope);
                 println!("handback_pending: {}", status.handback_pending);
+                println!("ledger_close_pending: {}", status.ledger_close_pending);
                 if let Some(at) = status.verified_at {
                     println!("verified_at: {at}");
                 }
@@ -4384,22 +3831,33 @@ async fn main() -> Result<()> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut initial = load_runtime_state(&config.state_file)?;
-    match recover_if_needed(
-        &config,
-        &mut initial,
-        "startup recovery; explicit activation required",
-    ) {
-        Ok(results) => {
-            for result in results {
-                info!("startup: {result}");
+    let recovery_config = config.clone();
+    let initial = tokio::task::spawn_blocking(move || -> Result<RuntimeState> {
+        let mut state = load_runtime_state(&recovery_config.state_file)?;
+        match recover_if_needed(
+            &recovery_config,
+            &mut state,
+            Handback::Recovery,
+            "startup recovery; explicit activation required",
+        ) {
+            Ok(results) => {
+                for result in results {
+                    info!("startup: {result}");
+                }
             }
+            Err(error) => error!("startup is passive; recovery unverified: {error:#}"),
         }
-        Err(error) => error!("startup is passive; recovery pending: {error:#}"),
-    }
+        Ok(state)
+    })
+    .await
+    .context("join startup recovery")??;
 
     validate_control_config(&config)?;
-    resolve_postgres_conninfo(&config)?;
+    if let Err(error) = resolve_postgres_conninfo(&config) {
+        warn!(
+            "controller is available for physical handback, PostgreSQL is unconfigured: {error:#}"
+        );
+    }
 
     // Validate thermal solver is working (geometry loads OK)
     match heatpump_analysis::thermal::bisect_mwt_for_room("leather", 20.5, 5.0, 0.0, 0.0) {
@@ -4463,12 +3921,15 @@ async fn main() -> Result<()> {
     let app = axum::Router::new()
         .route("/trial/feedback", post(feedback::handle))
         .route("/status", get(api_status))
-        .route("/mode/occupied", post(api_mode_occupied))
-        .route("/mode/short-absence", post(api_mode_short_absence))
-        .route("/mode/away", post(api_mode_away))
-        .route("/mode/disabled", post(api_mode_disabled))
-        .route("/mode/monitor-only", post(api_mode_monitor_only))
-        .route("/kill", post(api_kill))
+        .route("/mode/heating_preview", post(preview::handle))
+        .route("/mode/heating_trial", post(lifecycle::api_start))
+        .route("/handback", post(lifecycle::api_handback))
+        .route("/mode/disabled", post(lifecycle::api_handback))
+        .route("/kill", post(lifecycle::api_handback))
+        .route("/mode/occupied", post(api_legacy_mode_unavailable))
+        .route("/mode/short-absence", post(api_legacy_mode_unavailable))
+        .route("/mode/away", post(api_legacy_mode_unavailable))
+        .route("/mode/monitor-only", post(api_legacy_mode_unavailable))
         .with_state(service.clone());
 
     let listener = tokio::net::TcpListener::bind(&config.http_bind).await?;
@@ -4499,7 +3960,12 @@ async fn main() -> Result<()> {
             .runtime
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        for result in recover_if_needed(&service.config, &mut state, "service shutdown")? {
+        for result in recover_if_needed(
+            &service.config,
+            &mut state,
+            Handback::Live,
+            "service shutdown",
+        )? {
             info!("shutdown: {result}");
         }
         Ok::<_, anyhow::Error>(())

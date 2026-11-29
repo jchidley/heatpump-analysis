@@ -16,13 +16,9 @@ The former DHW launch, volume-trigger, T1 prediction, weekday/timer-writing and 
 
 This spec verifies the overnight room target stays flat at the comfort-band floor until waking time, then steps back to the daytime comfort target.
 
-### Overnight coast guard near waking
+### Overnight trial never turns the zone off
 
-This spec verifies the overnight coast rule stops at the 30-minute pre-wake boundary so the controller cannot coast through the final warm-up window.
-
-### Overnight coast requires mild weather and headroom above the floor
-
-This spec verifies overnight coast is only allowed when Leather is still above the comfort-floor margin and outdoor conditions are mild enough to avoid a cold-night underheat.
+Above-floor Leather temperature at night does not turn the heating zone off. Invalid telemetry clears the target without ending the heating trial.
 
 ### Battery headroom threshold depends on DHW mode
 
