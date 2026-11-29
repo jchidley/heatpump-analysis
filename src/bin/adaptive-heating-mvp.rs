@@ -1,3 +1,6 @@
+#[path = "pilot/feedback.rs"]
+mod feedback;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -4458,6 +4461,7 @@ async fn main() -> Result<()> {
     };
 
     let app = axum::Router::new()
+        .route("/trial/feedback", post(feedback::handle))
         .route("/status", get(api_status))
         .route("/mode/occupied", post(api_mode_occupied))
         .route("/mode/short-absence", post(api_mode_short_absence))
