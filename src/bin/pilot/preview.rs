@@ -222,7 +222,7 @@ fn collect(service: &ServiceState) -> Result<Preview> {
         summary,
         kind: "heating_preview",
         ts,
-        preview_mode: Mode::Occupied,
+        preview_mode: Mode::HeatingTrial,
         coast_enabled: false,
         observed: Observed {
             runtime,

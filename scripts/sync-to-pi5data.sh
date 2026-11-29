@@ -11,11 +11,13 @@ OCTOPUS_TARIFF_REMOTE="/home/jack/github/octopus-tariff"
 
 echo "=== Syncing sources to ${REMOTE}:${REMOTE_DIR} ==="
 
-ssh "${REMOTE}" "mkdir -p ${REMOTE_DIR}/src/bin ${REMOTE_DIR}/src/thermal ${REMOTE_DIR}/model ${REMOTE_DIR}/data/canonical"
+ssh "${REMOTE}" "mkdir -p ${REMOTE_DIR}/src/bin/pilot ${REMOTE_DIR}/src/thermal ${REMOTE_DIR}/model ${REMOTE_DIR}/data/canonical"
 
 # Controller binary source
 scp "${LOCAL_ROOT}/src/bin/adaptive-heating-mvp.rs" \
     "${REMOTE}:${REMOTE_DIR}/src/bin/adaptive-heating-mvp.rs"
+
+scp "${LOCAL_ROOT}/src/bin/pilot/"*.rs "${REMOTE}:${REMOTE_DIR}/src/bin/pilot/"
 
 # Thermal library modules
 scp ${LOCAL_ROOT}/src/thermal/*.rs "${REMOTE}:${REMOTE_DIR}/src/thermal/"

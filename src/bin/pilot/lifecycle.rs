@@ -62,6 +62,7 @@ fn boundary_now() -> DateTime<Utc> {
 
 #[derive(Clone, Copy)]
 enum Close {
+    Finished,
     Closed,
     AlreadyVaillant(DateTime<Utc>),
 }
@@ -134,11 +135,14 @@ impl Ledger for PgLedger<'_> {
             let tx = client.transaction().await?;
             // Match open_period/close_period's serialization. The current
             // period cannot change between inspection and the close call.
-            tx.query(
-                "SELECT 1 FROM pilot_trial.trial WHERE singleton FOR UPDATE",
+            let study = tx.query_opt(
+                "SELECT finished_at IS NOT NULL FROM pilot_trial.trial WHERE singleton FOR UPDATE",
                 &[],
             )
             .await?;
+            if study.is_some_and(|row| row.get::<_, bool>(0)) {
+                return Ok(Close::Finished);
+            }
             let open = tx
                 .query_opt(
                     "SELECT started_at, mode FROM pilot_trial.period WHERE ended_at IS NULL",
@@ -339,11 +343,20 @@ fn start_with(
     let cutoff = Cutoff::new(state, false);
     pending.pending_ledger_close = Some(cutoff);
     persist(config, state, pending)?;
-    if let Err(error) = ledger.close(cutoff, false) {
-        // No actuator mutation. Leave retry/recovery able to reconcile an
-        // ambiguous close; do not allow a later start past the unresolved edge.
-        state.last_reason = format!("heating trial start unverified: {error:#}");
-        return Err(error);
+    match ledger.close(cutoff, false) {
+        Ok(Close::Finished) => {
+            let mut passive = state.clone();
+            passive.needs_handback = false;
+            passive.pending_ledger_close = None;
+            passive.last_reason = "trial already finished; no settings changed".into();
+            persist(config, state, passive)?;
+            anyhow::bail!("The operator has finished this study; heating was not changed");
+        }
+        Ok(_) => (),
+        Err(error) => {
+            state.last_reason = format!("heating trial start unverified: {error:#}");
+            return Err(error);
+        }
     }
     state.pending_ledger_close = None;
 
@@ -465,6 +478,14 @@ fn handback_with(
             });
         }
         let at = match close {
+            Close::Finished => {
+                verify_period(config, PeriodMode::Vaillant)?;
+                return Ok(Transition {
+                    registers,
+                    action: "finished",
+                    summary: "Vaillant heating verified; the study is finished.",
+                });
+            }
             Close::AlreadyVaillant(at) => at,
             Close::Closed => {
                 verify_period(config, PeriodMode::Vaillant)

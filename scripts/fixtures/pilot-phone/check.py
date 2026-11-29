@@ -153,4 +153,12 @@ allowed = {"Hc1HeatCurve", "Hc1MinFlowTempDesired", "Z1OpMode"}
 for cmd in writes(events()):
     parts = cmd.split()
     assert len(parts) == 5 and parts[:3] == ["write", "-c", "700"] and parts[3] in allowed, cmd
+execute(app, "rm", "/tmp/partial")
+action("handback")
+sql("SELECT pilot_trial.finish(now(),'fixture: operator finished')")
+start, before = len(events()), periods()
+action("start-trial", False)
+action("handback")
+assert not writes(events()[start:]) and periods() == before, "finished study mutated"
+
 print("PASS: phone preview, verified start, idempotent handback, invalid/partial starts, heating-only writes")
