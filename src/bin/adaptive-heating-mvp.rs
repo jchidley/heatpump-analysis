@@ -1022,7 +1022,7 @@ mod ebus {
             deadline: Option<Instant>,
         ) -> Result<String> {
             let (reg, value) = self.fields()?;
-            let read = || read(config, "700", reg).with_context(|| format!("read {reg}"));
+            let read = || read_setting(config, reg, deadline);
             if self
                 .matches(&read()?, &value)
                 .with_context(|| format!("read {reg}"))?
@@ -1048,9 +1048,9 @@ mod ebus {
             Ok(format!("{reg}={value} (verified, written)"))
         }
 
-        pub(super) fn verify(self, config: &Config) -> Result<()> {
+        pub(super) fn verify(self, config: &Config, deadline: Option<Instant>) -> Result<()> {
             let (reg, value) = self.fields()?;
-            let actual = read(config, "700", reg).with_context(|| format!("read {reg}"))?;
+            let actual = read_setting(config, reg, deadline)?;
             ensure!(
                 self.matches(&actual, &value)
                     .with_context(|| format!("verify {reg}"))?,
@@ -1060,42 +1060,94 @@ mod ebus {
         }
     }
 
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct TransientReply(String);
+
+    fn remaining(deadline: Instant) -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "eBUS deadline expired");
+        Ok(left)
+    }
+
     fn command(config: &Config, cmd: &str, deadline: Option<Instant>) -> Result<String> {
+        let limit = Instant::now() + IO_TIMEOUT;
+        let limit = deadline.map_or(limit, |d| d.min(limit));
         let socket = (config.ebusd_host.as_str(), config.ebusd_port)
             .to_socket_addrs()?
             .next()
             .context("could not resolve ebusd address")?;
-        let mut stream = TcpStream::connect_timeout(&socket, IO_TIMEOUT)?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        ensure!(
-            deadline.is_none_or(|deadline| Instant::now() < deadline),
-            "control inputs expired while opening eBUS connection"
-        );
+        let mut stream = TcpStream::connect_timeout(&socket, remaining(limit)?)?;
+        stream.set_write_timeout(Some(remaining(limit)?))?;
         stream.write_all(format!("{cmd}\n").as_bytes())?;
         stream.shutdown(Shutdown::Write)?;
+        read_reply(&mut stream, limit)
+    }
 
-        let deadline = Instant::now() + IO_TIMEOUT;
+    // ebusd sends one value line and a blank line. Neither EOF nor a socket
+    // timeout proves that a plausible-looking prefix was the whole value.
+    fn read_reply(stream: &mut TcpStream, limit: Instant) -> Result<String> {
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 1024];
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            ensure!(!remaining.is_zero(), "incomplete ebusd reply");
-            stream.set_read_timeout(Some(remaining))?;
-            let n = stream.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
+            stream.set_read_timeout(Some(remaining(limit)?))?;
+            let n = match stream.read(&mut chunk) {
+                Err(e)
+                    if bytes.is_empty()
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                {
+                    return Err(TransientReply(format!("ebusd reply timeout: {e}")).into());
+                }
+                result => result.context("reading ebusd reply")?,
+            };
+            ensure!(n != 0, "EOF before complete ebusd reply");
+            ensure!(bytes.len() + n <= 4096, "oversized ebusd reply");
             bytes.extend_from_slice(&chunk[..n]);
-            ensure!(bytes.len() <= 4096, "oversized ebusd reply");
+            remaining(limit)?;
+            if let Some(i) = bytes.iter().position(|&b| b == b'\n') {
+                if bytes.len() == i + 1 {
+                    continue;
+                }
+                ensure!(&bytes[i + 1..] == b"\n", "malformed ebusd frame");
+                let reply = std::str::from_utf8(&bytes[..i])?;
+                ensure!(
+                    !reply.is_empty()
+                        && reply == reply.trim()
+                        && !reply.chars().any(char::is_control),
+                    "invalid ebusd reply {reply:?}"
+                );
+                if matches!(
+                    reply,
+                    "ERR: read timeout" | "ERR: arbitration lost" | "ERR: SYN received"
+                ) {
+                    return Err(TransientReply(reply.into()).into());
+                }
+                ensure!(
+                    !reply.to_ascii_uppercase().starts_with("ERR"),
+                    "ebusd: {reply}"
+                );
+                return Ok(reply.into());
+            }
         }
-        let reply = std::str::from_utf8(&bytes)?.trim();
-        ensure!(
-            !reply.is_empty()
-                && reply.lines().count() == 1
-                && !reply.to_ascii_uppercase().starts_with("ERR"),
-            "invalid ebusd reply {reply:?}"
-        );
-        Ok(reply.into())
+    }
+
+    // Only settings verification gets a second fresh read. Never repeat a
+    // write (even on a transient-looking acknowledgement), or retry a value.
+    pub(super) fn read_setting(
+        config: &Config,
+        reg: &'static str,
+        deadline: Option<Instant>,
+    ) -> Result<String> {
+        let once = || read_before(config, "700", reg, deadline);
+        match once() {
+            Err(first) if first.is::<TransientReply>() => {
+                once().with_context(|| format!("read {reg} after {first}; fresh read failed"))
+            }
+            result => result.with_context(|| format!("read {reg}")),
+        }
     }
 
     pub(super) fn read(
@@ -1103,13 +1155,78 @@ mod ebus {
         circuit: &'static str,
         reg: &'static str,
     ) -> Result<String> {
+        read_before(config, circuit, reg, None)
+    }
+
+    fn read_before(
+        config: &Config,
+        circuit: &'static str,
+        reg: &'static str,
+        deadline: Option<Instant>,
+    ) -> Result<String> {
         ensure!(
             matches!(circuit, "700" | "hmu")
                 && !reg.is_empty()
                 && reg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "invalid eBUS read address"
         );
-        command(config, &format!("read -f -c {circuit} {reg}"), None)
+        command(config, &format!("read -f -c {circuit} {reg}"), deadline)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn pair() -> (TcpStream, TcpStream) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (client, listener.accept().unwrap().0)
+        }
+
+        #[test]
+        fn fragmented_frame_completes_while_peer_stays_open() {
+            let (mut client, mut peer) = pair();
+            let reader =
+                std::thread::spawn(move || read_reply(&mut client, Instant::now() + IO_TIMEOUT));
+            for fragment in [b"2".as_slice(), b"0\n", b"\n"] {
+                std::thread::sleep(Duration::from_millis(20));
+                peer.write_all(fragment).unwrap();
+            }
+            assert_eq!(reader.join().unwrap().unwrap(), "20");
+            drop(peer); // EOF cannot have completed the read above.
+        }
+
+        #[test]
+        fn partial_empty_malformed_and_oversized_frames_fail_closed() {
+            for wire in [
+                b"".as_slice(),
+                b"20",
+                b"20\n",
+                b"\n\n",
+                b"20\n19\n\n",
+                b"20\n\nextra",
+                b"\xff\n\n",
+                b"2\x000\n\n",
+                &[b'1'; 4097],
+            ] {
+                let (mut client, mut peer) = pair();
+                peer.write_all(wire).unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+                let err = read_reply(&mut client, Instant::now() + IO_TIMEOUT).unwrap_err();
+                assert!(!err.is::<TransientReply>(), "{wire:?}: {err}");
+            }
+        }
+
+        #[test]
+        fn silent_peer_is_transient_but_timeout_never_completes_a_partial_value() {
+            for prefix in [b"".as_slice(), b"20\n"] {
+                let (mut client, mut peer) = pair();
+                peer.write_all(prefix).unwrap();
+                let err = read_reply(&mut client, Instant::now() + Duration::from_millis(50))
+                    .unwrap_err();
+                assert_eq!(err.is::<TransientReply>(), prefix.is_empty());
+            }
+        }
     }
 }
 
@@ -1982,7 +2099,7 @@ fn run_outer_cycle(
             // Startup/activation verified our ownership. Re-check the mode before
             // a periodic decision so manual intervention doesn't get ignored.
             let result = Setting::Zone(ZoneMode::Night)
-                .verify(config)
+                .verify(config, None)
                 .and_then(|()| {
                     lifecycle::note_verified_trial(config, &mut state)?;
                     outer_heating(
@@ -2059,7 +2176,7 @@ fn run_inner_cycle(service: &ServiceState) -> Result<()> {
     let flow = parse_f64(ebusd_read(config, "700", "Hc1ActualFlowTempDesired"));
     let curve = parse_f64(ebusd_read(config, "700", "Hc1HeatCurve")).filter(|v| valid_curve(*v));
     let outside = outside_temperature(config);
-    let zone = Setting::Zone(ZoneMode::Night).verify(config);
+    let zone = Setting::Zone(ZoneMode::Night).verify(config, None);
     let status = control_status(config).ok();
     if zone.is_err()
         || !heating_status(status.as_deref())
@@ -2440,16 +2557,16 @@ mod tests {
                 stream.read_to_string(&mut command).unwrap();
                 assert_eq!(command, format!("{expected}\n"));
                 before_reply(expected);
-                stream.write_all(reply.as_bytes()).unwrap();
+                write!(stream, "{reply}\n\n").unwrap();
             }
         });
         (port, worker)
     }
 
     pub(super) const BASELINE_READS: [(&str, &str); 3] = [
-        ("read -f -c 700 Hc1HeatCurve", "0.55000001\n\n"),
-        ("read -f -c 700 Hc1MinFlowTempDesired", "20.0\n\n"),
-        ("read -f -c 700 Z1OpMode", "auto\n\n"),
+        ("read -f -c 700 Hc1HeatCurve", "0.55000001"),
+        ("read -f -c 700 Hc1MinFlowTempDesired", "20.0"),
+        ("read -f -c 700 Z1OpMode", "auto"),
     ];
 
     fn script_service(
@@ -2637,16 +2754,15 @@ mod tests {
 
     #[test]
     fn invalid_or_expired_pre_read_never_sends_a_write() {
-        for reply in ["-", "ERR: timeout", "", "NaN", "done\nERR: timeout", "0.73"] {
+        for reply in ["-", "ERR: timeout", "", "NaN", "done\nERR: timeout"] {
             let (service, peer) =
                 script_service(Mode::Disabled, vec![("read -f -c 700 Hc1HeatCurve", reply)]);
-            let deadline = (reply == "0.73").then(|| Instant::now() - Duration::from_secs(1));
-            assert!(Setting::Curve(0.55)
-                .ensure_before(&service.config, deadline)
-                .is_err());
+            assert!(Setting::Curve(0.55).ensure(&service.config).is_err());
             peer.join().unwrap();
         }
         let service = test_service_state(Mode::Disabled);
+        let expired = Setting::Curve(0.55).ensure_before(&service.config, Some(Instant::now()));
+        assert!(format!("{:#}", expired.unwrap_err()).contains("deadline expired"));
         for v in [f64::NAN, f64::INFINITY, 0.0, 4.01] {
             assert!(Setting::Curve(v).fields().is_err());
         }

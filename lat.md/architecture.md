@@ -104,7 +104,9 @@ Assumptions that are not enforced by the type system but will break the system i
 
 ### eBUS Availability
 
-ebusd must be running on localhost:8888. If down: reads error → `missing_core = true` → control skipped. No retry beyond cycle interval.
+The controller requires ebusd on localhost:8888. It accepts a single value line followed by a blank line, without waiting for the TCP connection to close (4 KiB frame limit, three seconds per attempt). A prefix at EOF or timeout is not a reply. Missing or invalid critical data inhibits control.
+
+Fixed-setting and heating-register checks use forced reads. A timeout with no reply bytes, or a framed `ERR: read timeout`, `ERR: arbitration lost` or `ERR: SYN received`, permits one fresh read on a new connection. Both attempts respect the original verification or control-input deadline; the full period scan still has 45 seconds. A mismatch, malformed reply or other error is final. Writes and trial POSTs are never retried by this policy.
 
 ### TSDB Topic and Field Naming
 

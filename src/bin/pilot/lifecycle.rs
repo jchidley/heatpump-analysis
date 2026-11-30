@@ -196,17 +196,13 @@ impl Ledger for PgLedger<'_> {
     }
 }
 
-// One missing bus reply during a seven-day timer scan is common. Repeat
-// only the forced read, never an acknowledged value, write or POST. The
-// enclosing period check still rejects the entire batch when it expires.
-fn read_fixed(config: &Config, reg: &'static str) -> Result<String> {
-    ebusd_read(config, "700", reg)
-        .or_else(|_| ebusd_read(config, "700", reg))
-        .with_context(|| format!("read {reg}"))
-}
-
-fn verify_number(config: &Config, reg: &'static str, expected: f64) -> Result<()> {
-    let value = read_fixed(config, reg)?;
+fn verify_number(
+    config: &Config,
+    reg: &'static str,
+    expected: f64,
+    deadline: Instant,
+) -> Result<()> {
+    let value = ebus::read_setting(config, reg, Some(deadline))?;
     ensure!(
         value
             .parse::<f64>()
@@ -216,8 +212,13 @@ fn verify_number(config: &Config, reg: &'static str, expected: f64) -> Result<()
     Ok(())
 }
 
-fn verify_text(config: &Config, reg: &'static str, expected: &str) -> Result<()> {
-    let value = read_fixed(config, reg)?;
+fn verify_text(
+    config: &Config,
+    reg: &'static str,
+    expected: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let value = ebus::read_setting(config, reg, Some(deadline))?;
     ensure!(
         value == expected,
         "verify {reg}: expected {expected}, got {value:?}"
@@ -225,16 +226,21 @@ fn verify_text(config: &Config, reg: &'static str, expected: &str) -> Result<()>
     Ok(())
 }
 
-fn verify_fixed_settings(config: &Config) -> Result<()> {
-    verify_number(config, "Z1DayTemp", config.baseline.z1_day_temp)?;
-    verify_number(config, "Z1NightTemp", config.baseline.z1_night_temp)?;
+fn verify_fixed_settings(config: &Config, deadline: Instant) -> Result<()> {
+    verify_number(config, "Z1DayTemp", config.baseline.z1_day_temp, deadline)?;
+    verify_number(
+        config,
+        "Z1NightTemp",
+        config.baseline.z1_night_temp,
+        deadline,
+    )?;
     // Same read-only evidence as scripts/verify-vaillant-period.sh;
     // these are the pilot's fixed settings, not live Octopus tariff windows.
-    verify_text(config, "HwcOpMode", "auto")?;
-    verify_text(config, "HwcSFMode", "auto")?;
-    verify_number(config, "HwcTempDesired", 45.0)?;
+    verify_text(config, "HwcOpMode", "auto", deadline)?;
+    verify_text(config, "HwcSFMode", "auto", deadline)?;
+    verify_number(config, "HwcTempDesired", 45.0, deadline)?;
     for timer in DHW_TIMERS {
-        verify_text(config, timer, FIXED_DHW_TIMER)?;
+        verify_text(config, timer, FIXED_DHW_TIMER, deadline)?;
     }
     Ok(())
 }
@@ -252,20 +258,17 @@ fn heating_settings(config: &Config, mode: PeriodMode) -> [Setting; 3] {
 }
 
 fn verify_period(config: &Config, mode: PeriodMode) -> Result<Vec<String>> {
-    let started = Instant::now();
-    verify_fixed_settings(config)?;
+    let deadline = Instant::now() + SAMPLE_MAX_AGE;
+    verify_fixed_settings(config, deadline)?;
     let registers = heating_settings(config, mode)
         .into_iter()
         .map(|setting| {
-            setting.verify(config)?;
+            setting.verify(config, Some(deadline))?;
             let (register, value) = setting.fields()?;
             Ok(format!("{register}={value} (verified)"))
         })
         .collect::<Result<_>>()?;
-    ensure!(
-        started.elapsed() < SAMPLE_MAX_AGE,
-        "pilot period readbacks expired"
-    );
+    ensure!(Instant::now() < deadline, "pilot period readbacks expired");
     Ok(registers)
 }
 
@@ -325,12 +328,14 @@ fn start_with(
     let outside =
         outside_temperature(config).context("activation requires valid outdoor temperature")?;
     ensure!(outside <= 17.0, "outdoors above adaptive heating limit");
-    let max_flow = parse_f64(ebusd_read(config, "700", "Hc1MaxFlowTempDesired"));
+    let deadline = started + SAMPLE_MAX_AGE;
+    let max_flow =
+        ebus::read_setting(config, "Hc1MaxFlowTempDesired", Some(deadline))?.parse::<f64>();
     ensure!(
-        max_flow.is_some_and(|v| (19.0..=45.0).contains(&v)),
+        max_flow.is_ok_and(|v| (19.0..=45.0).contains(&v)),
         "activation requires verified VRC 700 max heating flow at most 45°C"
     );
-    verify_number(config, "Z1NightTemp", config.model.setpoint_c)?;
+    verify_number(config, "Z1NightTemp", config.model.setpoint_c, deadline)?;
     let status = control_status(config)?;
     ensure!(
         heating_status(Some(&status)),
@@ -397,13 +402,12 @@ fn start_with(
         Err(error) => {
             // Even an ambiguous adaptive open must be closed on rollback. Do
             // not open Vaillant on a failed start: the gap is intentional.
-            let rollback =
-                handback_with(config, state, ledger, Handback::Abort, "trial start failed");
-            match rollback {
-                Ok(_) => Err(error).context(
-                    "trial start failed; heating returned to Vaillant, attribution unverified",
-                ),
-                Err(recovery) => Err(error).context(format!("trial start failed; {recovery:#}")),
+            let reason = format!("trial start failed: {error:#}");
+            match handback_with(config, state, ledger, Handback::Abort, &reason) {
+                Ok(_) => Err(anyhow!(
+                    "{reason}; heating returned to Vaillant, attribution unverified"
+                )),
+                Err(recovery) => Err(anyhow!("{reason}; recovery failed: {recovery:#}")),
             }
         }
     }
@@ -760,9 +764,90 @@ mod tests {
                 (read, "wrong timer"),
             ],
         );
-        verify_text(&service.config, reg, FIXED_DHW_TIMER).unwrap();
-        assert!(verify_text(&service.config, reg, FIXED_DHW_TIMER).is_err());
+        verify_text(
+            &service.config,
+            reg,
+            FIXED_DHW_TIMER,
+            Instant::now() + SAMPLE_MAX_AGE,
+        )
+        .unwrap();
+        assert!(verify_text(
+            &service.config,
+            reg,
+            FIXED_DHW_TIMER,
+            Instant::now() + SAMPLE_MAX_AGE
+        )
+        .is_err());
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn heating_verification_retries_only_explicit_transients_once() {
+        let curve = BASELINE_READS[0].0;
+        let ledger = FakeLedger::new(PeriodMode::Vaillant);
+        let (service, peer) = ledger.service(
+            Mode::Disabled,
+            vec![
+                (curve, "ERR: arbitration lost"),
+                BASELINE_READS[0],
+                (curve, "ERR: SYN received"),
+                (curve, "ERR: read timeout"),
+                (curve, "ERR: unknown command"),
+                (curve, "0.73"),
+                BASELINE_READS[2],
+            ],
+        );
+        let verify = || Setting::Curve(0.55).verify(&service.config, None);
+        verify().unwrap();
+        let err = format!("{:#}", verify().unwrap_err());
+        assert!(err.contains("SYN received") && err.contains("read timeout"));
+        assert!(format!("{:#}", verify().unwrap_err()).contains("unknown command"));
+        assert!(format!("{:#}", verify().unwrap_err()).contains("expected 0.55"));
+        Setting::Zone(ZoneMode::Auto)
+            .verify(&service.config, None)
+            .unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn uncertain_start_write_is_not_resent_and_both_failures_remain_visible() {
+        let ledger = FakeLedger::new(PeriodMode::Vaillant);
+        let mut script = activation();
+        let i = script
+            .iter()
+            .position(|(cmd, _)| cmd.starts_with("write"))
+            .unwrap();
+        script.truncate(i + 1);
+        script[i].1 = "ERR: read timeout";
+        script.extend([
+            (BASELINE_READS[0].0, "ERR: not found"),
+            BASELINE_READS[1],
+            BASELINE_READS[2],
+        ]);
+        let (service, peer) = ledger.service(Mode::Disabled, script);
+        let mut state = service.runtime.lock().unwrap();
+        let err = start_with(&service, &mut state, &ledger, room())
+            .err()
+            .unwrap();
+        peer.join().unwrap();
+        let saved = load_runtime_state(&service.config.state_file).unwrap();
+        for text in [format!("{err:#}"), saved.last_reason] {
+            assert!(
+                text.contains(
+                    "trial start failed: write Hc1MinFlowTempDesired=19: ERR: read timeout"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("physical heating handback unverified")
+                    && text.contains("read Hc1HeatCurve: ebusd: ERR: not found"),
+                "{text}"
+            );
+        }
+        assert!(saved.needs_handback && saved.verified_at.is_none());
+        assert_eq!(saved.mode, Mode::Disabled);
+        assert!(ledger.period.get().is_none());
+        fs::remove_file(&service.config.state_file).unwrap();
     }
 
     #[test]

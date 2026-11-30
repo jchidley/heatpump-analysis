@@ -769,7 +769,7 @@ mod tests {
                     "Status01" => "1;2;3;4;5;hwc",
                     _ => panic!("unexpected read: {command}"),
                 };
-                stream.write_all(reply.as_bytes()).unwrap();
+                write!(stream, "{reply}\n\n").unwrap();
                 reads.push(reg.to_owned());
             }
             panic!("test did not finish");
