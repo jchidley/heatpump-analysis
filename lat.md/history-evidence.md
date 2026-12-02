@@ -62,6 +62,14 @@ Historical review is for retrospective evidence, not live control decisions.
 - Treat `history-review` verdicts as heuristic summaries, not final truth
 - Separate direct observations, derived fields, and warning-backed inferences when promoting facts into plan docs or `lat.md/`
 
+## Afternoon comfort replay
+
+[Afternoon replay SQL](../scripts/afternoon-replay.sql) tests whether a 12:45 UK-time forecast would have identified an afternoon needing earlier heat. It is retrospective, read-only and **not a live recommendation**. Run with `psql -XqAt -v ON_ERROR_STOP=1 -f scripts/afternoon-replay.sql` on an authorised energy database connection. The JSON contains aggregate scores and daily predicted/observed pairs; charge-end and heating-return times are minutes after 13:00 local. Null means unavailable, not zero.
+
+The November 2026 replay uses the preceding 60 days where available, never the evaluated day's later readings for its prediction. It compares five earlier similar afternoons using cylinder lower temperature, recent draw-register change, outdoor temperature and DHW mode. Room predictions use changes on earlier days with similar room temperature, trend, weather and charge likelihood. Score DHW against compressor observations (not timer openings or proof of a full cylinder); score temperature against Leather’s lower band during 13:00–16:00 and 16:00–19:00, and against readings near 16:00 and 19:00 in Leather and Aldora. A room reading does not establish occupancy or comfort. Use clock-time and unchanged-temperature baselines before crediting a model. Grid-import and 19:00–22:00 available-battery readings are observed outcomes, not forecast inputs.
+
+The replay uses measurement timestamps, not archived ingestion timestamps. Historical timer settings and control policy can differ, and no shifted-heat counterfactual is observed. It cannot demonstrate the benefit of extra heating. Do not enable a preheat rule on the basis of a month without below-band peak examples.
+
 ## Live pilot observation
 
 For the supervised space-heating trial, `heating-pilot-observer.timer` on pi5data samples the controller's cached `/status` and the hub's cached `/api/hot-water` once a minute.
