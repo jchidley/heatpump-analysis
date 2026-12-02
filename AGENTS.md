@@ -31,15 +31,11 @@ Rust CLI + Python thermal model for heat pump analysis. Vaillant Arotherm Plus 5
 | Thermal snapshot | `cargo run --bin heatpump-analysis -- thermal-snapshot export --config model/thermal-config.toml --signoff-reason "reason" --approved-by-human` |
 | Thermal control table | `cargo run --bin heatpump-analysis -- thermal-control-table --config model/thermal-config.toml` |
 | Regression check | `bash scripts/thermal-regression-ci.sh` |
-| Adaptive heating MVP | `cargo run --bin adaptive-heating-mvp -- --config model/adaptive-heating-mvp.toml run` |
-| Adaptive heating status | `cargo run --bin adaptive-heating-mvp -- --config model/adaptive-heating-mvp.toml status` |
-| Adaptive heating restore | `cargo run --bin adaptive-heating-mvp -- --config model/adaptive-heating-mvp.toml restore-baseline` |
+| Adaptive heating (status, preview, supervised switch, verified hand-back) | [Operator runbook](deploy/pilot-trial/OPERATIONS.md); use the installed service, not a second writer |
 | DHW sessions | `cargo run --bin heatpump-analysis -- dhw-sessions --days 7` |
 | DHW sessions (verbose) | `cargo run --bin heatpump-analysis -- dhw-sessions --days 12 --no-write` |
 | DHW sessions (JSON) | `cargo run --bin heatpump-analysis -- dhw-sessions --days 7 --format json` |
-| Sync sources to pi5data | `bash scripts/sync-to-pi5data.sh` |
-| Build on pi5data | `ssh pi5data 'cd ~/adaptive-heating-mvp && . ~/.cargo/env && cargo build --release'` |
-| Deploy (restart service) | `ssh pi5data 'sudo systemctl restart adaptive-heating-mvp'` |
+| Controller release (requires explicit approval; not a trial switch) | [Deployment workflow](lat.md/architecture.md#deployment-workflow) |
 | Controller logs | `ssh pi5data 'journalctl -u adaptive-heating-mvp --since "1 hour ago" --no-pager'` |
 
 
@@ -51,7 +47,7 @@ Use `lat.md/` for current project truth and `lat.md/src/` plus the source tree f
 
 - `lat.md/constraints.md` — boundaries, gotchas, eBUS timer rules, duplicated values
 - `lat.md/domain.md` — operating states, house model, DHW cylinder, tariff, feeds
-- `lat.md/heating-control.md` — adaptive controller, overnight logic, modes, pilot history
+- `lat.md/heating-control.md` — heating-only write scope, two-loop control and recovery
 - `lat.md/infrastructure.md` — hosts, MQTT, eBUS stack, room sensors, baseline VRC 700 settings
 - `lat.md/architecture.md` — binaries, data flow, config split, implicit contracts
 - `lat.md/history-evidence.md` — default review window and history-review boundaries
@@ -61,7 +57,7 @@ Use `lat.md/` for current project truth and `lat.md/src/` plus the source tree f
 ## Fast reminders
 
 - Thermal/history commands: `cargo run --bin heatpump-analysis -- ...`
-- Adaptive controller API: `http://pi5data:3031` (phone proxy `http://pi5data:3030`)
+- Controller changes: follow `src/bin/pilot/lifecycle.rs` and its fake-ledger/bus tests for verified transfers. Test locally with `cargo +1.96.0 test --offline --locked --bin adaptive-heating-mvp`; use the runbook’s disposable two-service fixture for HTTP or actuator changes. Never use the plant as a test fixture.
 - Infrastructure rebuild/recovery: `heating-monitoring-setup.md`, `docs/emon-installation-runbook.md`
 - Secrets and tokens: `deploy/SECRETS.md`
 - **PostgreSQL queries from dev machine**: use `TIMESCALEDB_CONNINFO` with `psql`. See `lat.md/infrastructure.md#Ad-hoc PostgreSQL Queries from Dev Machine`.

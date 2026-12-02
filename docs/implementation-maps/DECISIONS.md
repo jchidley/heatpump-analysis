@@ -52,23 +52,13 @@
 
 **Where**: `docs/heating-plan.md`, `docs/pico-ebus-plan.md`
 
-### D7: Baseline restore on stop/kill
+### D7: Verified hand-back
 
-**Status:** active
+See [startup and shutdown](../../lat.md/heating-control.md#startup-and-shutdown) for the installed baseline and recovery boundary. Process exit or a saved mode does not prove Vaillant control.
 
-**What**: On shutdown, restore `Z1OpMode=auto` + `Hc1HeatCurve=0.55` + `Hc1MinFlowTempDesired=20`. VRC 700 resumes timer control with factory defaults.
+### D8: Fixed heating reference
 
-**Where**: `src/bin/adaptive-heating-mvp.rs::restore_baseline()`, `model/adaptive-heating-mvp.toml` `[baseline]`
-
-### D8: Z1OpMode=night (SP=19) + MinFlow=19 during V2 operation
-
-**Status:** active
-
-**What**: On startup, set `Z1OpMode=night` (value 3) + `Hc1MinFlowTempDesired=19`. VRC 700 uses `Z1NightTemp` (19°C) permanently. Disables Optimum Start, day/night transitions, timer interference. MinFlow=19 removes the hidden 20°C floor that prevented genuine coast.
-
-**Why**: SP=19 with `Z1OpMode=off` gives genuine zero heating. Previous approach (curve 0.10 at MinFlow=20) still produced 20°C+ flow — the MinFlow floor was invisible until the first coast night.
-
-**Where**: `src/bin/adaptive-heating-mvp.rs` startup + `control_loop()`, `docs/heating-plan.md`
+The controller selects night mode with a 19°C reference on **explicit takeover**, not on startup. See [heating control](../../lat.md/heating-control.md).
 
 ### D9: Inner loop replaces all EMAs
 
@@ -94,15 +84,9 @@
 
 **What**: 30m² glass, sub-hour time constant, massive solar/wind sensitivity.
 
-### D12: DHW must remain socially reliable
+### D12: DHW remains with Vaillant
 
-**Status:** active, strategy evolving
-
-**What**: DHW availability is a hard constraint. Phase 1a: Cosy windows + HwcStorageTemp < 40°C → `HwcSFMode=load`. Phase 2 will use Multical T1 for DHW decisions (0.01°C/2s at actual hot outlet vs VR10 NTC 0.5°C/30s at 600mm).
-
-**Key finding**: eco mode fails below 5°C (95% hit 120-min timeout). Normal mode avg 60 min, works everywhere. See DHW duration model in `docs/dhw-plan.md`.
-
-**Preferred Phase 2 strategy**: charge at 22:00 Cosy window, monitor T1 overnight (0.23°C/h standby drop, P75 of 47 measured segments), top up at 04:00 Cosy if T1 below comfort threshold. Cosy windows preferred to reduce battery pressure on cold days.
+The trial observes hot water and yields to DHW operation; it cannot request a charge or change the timers. See [DHW scope](../../docs/dhw-plan.md).
 
 ### D13: Legionella as monitored risk, not constant high setpoint
 

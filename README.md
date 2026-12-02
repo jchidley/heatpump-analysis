@@ -4,6 +4,8 @@ Analyse heat pump performance from [emoncms.org](https://emoncms.org) monitoring
 
 Built for a **Vaillant Arotherm Plus 5kW** with the emonHP monitoring bundle.
 
+To check who controls the heating, preview a change or return to Vaillant, use the [heating trial operator runbook](deploy/pilot-trial/OPERATIONS.md). The analysis commands below do not start an adaptive period.
+
 This README is a signpost for human readers:
 - use it for quick start, command discovery, and navigation
 - use `docs/` for human explanations and task guides

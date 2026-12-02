@@ -4,7 +4,7 @@ Hard rules, known pitfalls, and things that must not be changed without careful 
 
 ## Minimum Electrical Input Principle
 
-The sole cost function is total electrical kWh drawn from the grid. All control decisions — overnight trajectory, coast/heat switching, flow-temp selection, DHW scheduling — must minimise this.
+Use the [comfort-first heating plan](../docs/heating-plan.md) when comparing periods. The controller selects heating flow; it does not schedule DHW, switch the zone off to coast or optimise grid-import timing.
 
 COP is a derived intermediate, not a target. If electrical input is minimised, COP is necessarily good. Thermal energy delivered is an output of the physics, not a goal. Do not optimise for “best COP” or “lowest thermal energy” — these can conflict with minimum electrical cost (e.g. coasting saves thermal energy but forces higher flow during reheat, destroying COP and increasing electrical cost).
 
@@ -24,7 +24,7 @@ Invariants that protect system integrity. Violating these risks silent data corr
 - 45°C max flow on heating — emitter capacity and COP limit
 - No heating above 17°C outside — empirically, solar/internal gains are sufficient
 - No runtime learning — `room_offset` EMA ran away to +2.18°C overnight (learned cooling trend as "model error", suppressed preheat by ~8°C). Static calibration only.
-- **During a Cosy window, battery SoC / headroom must never gate heating or DHW decisions.** Grid electricity is at its cheapest — it's the best time to run either. The headroom signal only gates decisions in non-Cosy windows (00:00–04:00, 07:00–13:00, 16:00–22:00). The energy-hub headroom value is also unreliable during Cosy because it projects base-load drain from current SoC without accounting for active grid charging.
+- Battery SoC and headroom are observational in the heating trial, not permission to adjust heating, launch DHW or change timers in any tariff window.
 
 ## PostgreSQL-First Analysis
 
@@ -61,7 +61,7 @@ Non-obvious code behaviours that have caused bugs or confusion.
 - `ebusd-poll.sh` uses `nc | head -1` to avoid ebusd TCP hanging
 - DHW boost via z2m-hub only — no auto-trigger script.
 - `Hc1ActualFlowTempDesired` reads 0.0 during HP standby — inner loop must guard against this or it ramps the curve to max
-- Cross-compiling for pi5data (aarch64) from WSL2 fails: `gnu` target needs GLIBC 2.39 but pi5data has 2.36 (bookworm). `musl` target exists but is slow to build. Current workflow: dev on laptop (`cargo check`), release build natively on pi5data via `scripts/sync-to-pi5data.sh`. See [[architecture#Implicit Contracts#Deployment Workflow]].
+- Cross-compiling for pi5data (aarch64) from WSL2 fails: `gnu` target needs GLIBC 2.39 but pi5data has 2.36 (bookworm). `musl` target exists but is slow to build. Current workflow: dev on laptop (`cargo check`), release build natively against the staged Pi manifest and lockfile. Source sync is not deployment. See [[architecture#Implicit Contracts#Deployment Workflow]].
 - ebusd container has no persistent volumes — `docker restart` re-downloads config CSVs from CDN. If CDN is unreachable, message definitions are lost. Always use `docker compose restart` (recreates properly) not bare `docker restart`.
 
 ## Sensor Gotchas

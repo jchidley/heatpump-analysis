@@ -113,6 +113,16 @@ def runtime_status():
 
 
 runtime = runtime_status()
+# Obsolete clients must not be able to switch *either* way. Test the actual
+# controller routes, not the phone's allowlist or just the handler in isolation.
+for path in ("kill", "mode/disabled", "mode/occupied", "mode/away",
+             "mode/short-absence", "mode/monitor-only"):
+    raw = execute(app, "curl", "--noproxy", "*", "-sS", "--max-time", "30",
+                  "-w", "\n%{http_code}", "-X", "POST", "http://127.0.0.1:3031/" + path)
+    body, code = raw.rsplit("\n", 1)
+    assert code == "410" and json.loads(body)["ok"] is False, (path, raw)
+assert not writes(events()) and periods() == before and runtime_status() == runtime, "legacy POST altered control"
+
 at = sql("SELECT to_char(now() AT TIME ZONE 'UTC' - interval '20s', "
          "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
 hot = dict(observation_id="phone-hot", observed_at=at, person="Carol",

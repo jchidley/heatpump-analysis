@@ -2,6 +2,8 @@
 
 # Architecture
 
+Historical implementation snapshot. The heating modes, kill toggle and startup behaviour below are retired; use the [heating trial operator runbook](../../deploy/pilot-trial/OPERATIONS.md), not these routes.
+
 ## Module Dependency Graph
 
 ```
@@ -75,50 +77,19 @@ PostgreSQL / TimescaleDB (pi5data:5432, db "energy")
                                                └──→ artifacts/thermal/*.json
 ```
 
-### Adaptive heating V2 control path (live on pi5data)
+### Adaptive heating control path
 
-```
-Open-Meteo forecast API (hourly: temp, solar, humidity)
-  └──→ ForecastCache (refreshed every 3600s)
-
-eBUS (ebusd TCP :8888)
-  ├── reads: RunDataStatuscode, DisplayedOutsideTemp, Hc1ActualFlowTempDesired,
-  │          Hc1HeatCurve, HwcStorageTemp, CurrentCompressorUtil,
-  │          RunDataElectricPowerConsumption, CurrentYieldPower,
-  │          RunDataFlowTemp, RunDataReturnTemp
-  ├── writes: Hc1HeatCurve (inner loop), Z1OpMode (startup/shutdown),
-  │           HwcSFMode (DHW boost)
-  │
-PostgreSQL / TimescaleDB
-  ├── reads: Leather temp, Aldora temp, Tesla, Multical, controller history
-  ├── writes: adaptive_heating_mvp table (decision logs)
-
-  └──→ Outer loop (900s): forecast → live thermal solver (bisect_mwt_for_room) → target_flow + initial curve
-         │
-         └──→ Inner loop (60s): error = target_flow - Hc1ActualFlowTempDesired
-                │                  curve += gain × error (proportional feedback)
-                │
-                ├──→ eBUS write: Hc1HeatCurve
-                ├──→ PostgreSQL (decision metrics)
-                └──→ JSONL file (full decision audit log)
-```
+See [heating control](../../lat.md/heating-control.md) for the two loops and the heating-only register boundary.
 
 ### Mobile control path
 
-```
-Phone browser
-  → z2m-hub (pi5data:3030) /api/heating/*
-    → HTTP proxy to adaptive-heating-mvp (pi5data:3031) /mode/*, /status, /kill
-```
+See the [trial runbook](../../deploy/pilot-trial/OPERATIONS.md) for the supported phone and controller routes.
 
 ## Implicit Contracts
 
 ### eBUS availability
 
-The adaptive-heating-mvp assumes ebusd is running on localhost:8888 and responsive. If ebusd is down:
-- reads return errors → `missing_core = true` → control logic skipped
-- writes fail → logged but control cycle continues
-- no retry/reconnect logic beyond the cycle interval
+See the [controller I/O contract](../../lat.md/architecture.md#implicit-contracts) for verification, deadlines and transient reads.
 
 ### Telemetry topic naming
 
@@ -131,11 +102,9 @@ The emonth2 uses `value` while Zigbee sensors use `temperature`. PostgreSQL rout
 
 ### VRC 700 baseline safety net
 
-On startup: `Z1OpMode=night` (value 3) + `Hc1MinFlowTempDesired=19`, but only when persisted mode is active. If persisted mode is `Disabled` or `MonitorOnly`, startup skips eBUS initialisation so the baseline stays untouched. On shutdown/kill: `restore_baseline()` writes `Z1OpMode=auto` + `Hc1HeatCurve=0.55` + `Hc1MinFlowTempDesired=20`. `/kill` is now a toggle: disabled → restore baseline, disabled state; disabled + `/kill` again → reinitialise eBUS and resume `Occupied`.
+See [startup and shutdown](../../lat.md/heating-control.md#startup-and-shutdown). Only an explicit trial start takes over; neither launch nor hand-back resumes a trial.
 
-### Coast mechanism
-
-Coast uses `Z1OpMode=off` (not a low curve). `RuntimeState.heating_off` tracks this state. Two restore points write `Z1OpMode=night` to re-enable: (1) entering waking/preheat hours, (2) during overnight when maintain becomes true or preheat is ≤15 min away. Previous approach (curve 0.10) failed because `Hc1MinFlowTempDesired=20` created a hidden floor.
+The [overnight strategy](../../lat.md/heating-control.md#overnight-strategy) does not switch the zone off.
 
 ### ΔT stabilisation contract
 
@@ -163,4 +132,4 @@ Since Phase 1b, `adaptive-heating-mvp` calls `heatpump_analysis::thermal::bisect
 
 ### Deployment workflow
 
-Current deployment is: edit on laptop, sync controller sources with `scripts/sync-to-pi5data.sh`, then build natively on pi5data and restart the systemd service. Cross-compiling from WSL2 to pi5data's glibc is no longer the primary path.
+See the [controller release procedure](../../lat.md/architecture.md#deployment-workflow); source sync is not a release.

@@ -8,7 +8,7 @@ Executable specs for safety- and cost-sensitive invariants.
 
 ## Adaptive heating controller
 
-These tests pin current controller and observation rules.
+These tests pin current controller and observation rules. The [two-service fixture](../scripts/fixtures/pilot-phone/check.py) also posts to the real controller router: obsolete mode and kill requests must be rejected without plant writes, a mode change or a ledger transition. Run it using the [operator runbook](../deploy/pilot-trial/OPERATIONS.md#disposable-verification).
 
 The former DHW launch, volume-trigger, T1 prediction, weekday/timer-writing and dedup specs are retired: those scheduling and timer control paths were removed, not proven by the remaining observation helpers. Historical behavior is available in git history.
 

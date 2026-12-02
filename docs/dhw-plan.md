@@ -8,20 +8,11 @@ Use these `lat.md` sections for the current operational truth behind this plan:
 
 - [`lat.md/domain.md#DHW Cylinder`](../lat.md/domain.md#dhw-cylinder) — cylinder facts, charging behaviour, scheduling, contention with heating
 - [`lat.md/domain.md#Cosy Tariff`](../lat.md/domain.md#cosy-tariff) — tariff structure and battery/headroom context
-- [`lat.md/heating-control.md#Active DHW Scheduling`](../lat.md/heating-control.md#active-dhw-scheduling) — how the live controller currently makes DHW timing decisions
-- [`lat.md/architecture.md#Live Control Path`](../lat.md/architecture.md#live-control-path) — how telemetry and control decisions flow through the system
+- [DHW observation and retired scheduling](../lat.md/heating-control.md#dhw-observation-and-retired-scheduling) — why the heating controller does not schedule hot water
 
 ## Current status
 
-For live operational status and open items, see [`lat.md/plan.md`](../lat.md/plan.md). For current DHW scheduling behaviour, see [`lat.md/domain.md#DHW Cylinder`](../lat.md/domain.md#dhw-cylinder) and [`lat.md/heating-control.md#Active DHW Scheduling`](../lat.md/heating-control.md#active-dhw-scheduling).
-
-**Summary as of 11 Apr 2026:** DHW scheduling is operational within the adaptive heating controller. Evening Cosy charge, T1 prediction for morning decisions, and `HwcSFMode=load` triggering all work. The main open software item remains draw prediction (volume-aware demand budgeting). See `lat.md/plan.md` for the full open items list.
-
-## What this page is for
-
-Use this page when you want a quick human overview of where to read next.
-
-The detailed current DHW behaviour is maintained in `lat.md` because it changes with controller logic, battery inputs, and operating rules. This page should stay short and should not duplicate scheduling rules, thresholds, or control logic.
+The Vaillant decides whether to charge during fixed timer windows. The heating trial observes DHW and yields to it; it does not change timers, launch a charge or choose charge times from T1 or battery headroom. The spring software scheduler is historical. Use the [trial runbook](../deploy/pilot-trial/OPERATIONS.md) for scope and evidence, and [open DHW questions](../lat.md/plan.md#dhw-scheduling) for follow-up.
 
 ## Supporting human-readable docs
 

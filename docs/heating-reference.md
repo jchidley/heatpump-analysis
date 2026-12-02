@@ -58,7 +58,7 @@ The operational rules are in [`../lat.md/heating-control.md`](../lat.md/heating-
 
 - running adaptive control with `Z1OpMode=night` and `SP=19` removes timer transitions and Optimum Start interference
 - a low curve is **not** equivalent to off if `Hc1MinFlowTempDesired` is still imposing a floor
-- this is why genuine coast uses `Z1OpMode=off`
+- the spring pilot used zone-off coasting; the supervised trial deliberately does not
 
 ## Inner-loop tuning notes
 
@@ -75,7 +75,7 @@ For the official write surface, use [`../lat.md/heating-control.md#Writable eBUS
 Extra notes worth preserving here:
 
 - `Z1QuickVetoTemp` exists, but is not part of the normal adaptive-controller loop
-- `SetModeOverride` to the HMU remains a future bypass option; direct HMU control is not the current operating model
+- direct HMU `SetModeOverride` is not a supported controller write
 
 ## System pressure note
 
@@ -114,5 +114,4 @@ cargo build --release
 
 - `CurrentCompressorUtil` returns negative values in practice and is not trustworthy for control
 - some apparent sawtooth behaviour was just normal mode transitions around DHW charges
-- a service hang on 2 Apr was traced to missing reqwest timeouts and fixed with 10s HTTP timeouts
-- a long Leather underperformance window on 2 Apr was consistent with the conservatory door being open, not controller instability
+- distinguish missing telemetry and changes in room heat loss (e.g. an open door) from a controller fault

@@ -7,7 +7,7 @@ Three Rust binaries sharing a thermal solver library. Data flows from emoncms an
 The project produces three binaries from a single Cargo workspace with a library crate.
 
 - **`heatpump-analysis`** (default binary): CLI for data sync, state classification, COP analysis, thermal modelling, DHW session analysis, and history review. ~1,411 lines in `main.rs` + modules.
-- **`adaptive-heating-mvp`**: long-lived service on pi5data. Model-predictive heating controller with HTTP API. ~2,574 lines. Depends on the thermal solver via `heatpump_analysis::thermal::bisect_mwt_for_room()`.
+- **`adaptive-heating-mvp`**: long-lived service on pi5data. Model-predictive heating controller with HTTP API. Depends on the thermal solver via `heatpump_analysis::thermal::bisect_mwt_for_room()`.
 - **`thermal-regression-check`**: CI tool comparing thermal artifacts against baselines. 607 lines.
 
 `src/lib.rs` exposes `pub mod thermal` so the adaptive controller can call solver functions as a library dependency. `thermal_geometry.json` must be deployed alongside the binary.
@@ -92,7 +92,7 @@ Tariff rate lookup and window discovery use the shared `octopus-tariff` crate (`
 Markdown in this repo has distinct roles to avoid conflicting truths.
 
 - `lat.md/` holds current structured truth for architecture, domain rules, constraints, infrastructure, and controller behaviour
-- `plan.md` carries the newest operational truth for active items, and any operational fact that remains relevant should eventually be reconciled back into the appropriate thematic `lat.md/` file
+- `plan.md` holds open work; status, verified readbacks and ledger periods, not a plan refresh, establish current heating ownership
 - `docs/` and top-level markdown provide human explanations, runbooks, and other non-canonical narrative material; they should point back to `lat.md/` for live facts
 - when first-party docs are condensed, durable operator/reference detail should stay in the active docs and old wording can be recovered from git history rather than a permanent mirror
 - `docs/implementation-maps/` preserves the retired code-truth snapshots for human onboarding and file discovery, while `lat.md/src/` holds any file-level source pages that the project keeps alongside the thematic graph; otherwise use the source tree directly for implementation discovery
@@ -116,9 +116,7 @@ The emonth2 uses the `value` field while Zigbee sensors use `temperature`; Postg
 
 ### VRC 700 Baseline Safety
 
-Startup and shutdown writes ensure the VRC 700 can resume autonomous operation if the controller crashes.
-
-Startup: `Z1OpMode=night` + `Hc1MinFlowTempDesired=19`. Shutdown: `Z1OpMode=auto` + `Hc1HeatCurve=0.55` + `Hc1MinFlowTempDesired=20`. Normal crash: house at 19°C with last curve — safe. Coast crash (`Z1OpMode=off`): heating is off — `heating_off` flag tracks this, restore points re-enable on next waking/preheat.
+Service launch is passive. The controller locks its state-file writer and serialises transitions with the control loop. Startup, orderly shutdown and stopped-service recovery handle unfinished heating hand-back; a restart never grants fresh adaptive ownership. The physical readback and ledger closure can fail independently. See [[heating-control#Startup and Shutdown]] and the [operator runbook](../deploy/pilot-trial/OPERATIONS.md); do not infer a safe baseline from process exit.
 
 ### Thermal Solver Compilation
 
@@ -126,13 +124,11 @@ Since Phase 1b, `adaptive-heating-mvp` calls `bisect_mwt_for_room()` directly fr
 
 ### Deployment Workflow
 
-Dev on laptop (fast `cargo check`), release build natively on pi5data (correct glibc). Cross-compile from WSL2 fails due to glibc version mismatch (host 2.39 vs pi5data bookworm 2.36).
+Build and test locally first. For an approved release, build the ARM64 binary natively against the Pi installation’s manifest and lockfile with `cargo build --locked --release --bin adaptive-heating-mvp`. Build in a staging directory, not over the executable used by systemd. The laptop's glibc and manifest are not suitable substitutes.
 
-`scripts/sync-to-pi5data.sh` now syncs the controller-specific sources directly onto the matching remote paths: `src/bin/adaptive-heating-mvp.rs`, thermal modules, `lib.rs`, `thermal_geometry.json`, `model/control-table.json`, config, `src/octopus_tariff.rs`, and the full local `~/git/octopus-tariff/` path dependency to `~/github/octopus-tariff/` on pi5data. The remote build now runs `cargo build --release --bin adaptive-heating-mvp`, so the produced artifact already lands at `target/release/adaptive-heating-mvp` and systemd executes the exact freshly built path without an extra copy step. Service restart: `sudo systemctl restart adaptive-heating-mvp`.
+`scripts/sync-to-pi5data.sh` copies this controller's Rust sources only. It requires approval for the remote write; it does not install dependencies, replace the Pi manifest, lockfile, model files or settings, deploy a binary, restart the service, or switch the trial. Review any dependency or model changes separately.
 
-For TSDB migration rehearsals that must not touch the live service, `scripts/stage-controller-tsdb-verify.sh` layers on top of that workflow: it syncs, preserves the previous release binary on `pi5data`, builds the current controller release, writes a separate `model/adaptive-heating-mvp.postgres-verify.toml`, and runs a read-only PostgreSQL predeploy check against that same freshly built `target/release/adaptive-heating-mvp` artifact without restarting systemd.
-
-When a real runtime window is required, `scripts/run-controller-tsdb-verify-window.sh` performs the next-safe step: it temporarily stops the main service, launches the already-fresh `target/release/adaptive-heating-mvp` path in a transient systemd unit with PostgreSQL conninfo only, then restores baseline and restarts the main service so the verification path is exercised without changing the permanent systemd unit or checked-in config.
+Before replacing a binary, verify Vaillant hand-back and ledger attribution, confirm DHW is not charging, and retain a verified rollback of the installed binary and matching sources. After the approved restart, confirm the running binary hash, disabled status, no pending recovery, a no-write preview and the independent Vaillant baseline. Starting a trial is a separate decision. See the [operator runbook](../deploy/pilot-trial/OPERATIONS.md). Do not use the retired TSDB migration rehearsals as deployment or verification procedures.
 
 ### History Review Session Scope
 

@@ -9,6 +9,7 @@ Choose the question you are trying to answer.
 | Question | Best place to start |
 |---|---|
 | What does the system currently do? | [`../lat.md/`](../lat.md/) |
+| How do I preview heating, start a supervised period or return to Vaillant? | [Heating trial operator runbook](../deploy/pilot-trial/OPERATIONS.md) |
 | Why was a control or DHW decision made? | [Heating plan](heating-plan.md), [DHW plan](dhw-plan.md) |
 | How do I perform an operational task? | [History evidence workflows](history-evidence-workflows.md), [emon installation runbook](emon-installation-runbook.md), [`../deploy/SECRETS.md`](../deploy/SECRETS.md) |
 | Where is TSDB migration tracked? | [`../lat.md/tsdb-migration.md`](../lat.md/tsdb-migration.md) for repo-local cutover, `~/git/energy-hub/lat.md/tsdb-migration.md` for shared platform phases |

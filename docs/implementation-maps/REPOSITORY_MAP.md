@@ -2,6 +2,8 @@
 
 # Repository Map
 
+Historical implementation snapshot. The heating modes, kill toggle and startup behaviour below are retired; use the [heating trial operator runbook](../../deploy/pilot-trial/OPERATIONS.md), not these routes.
+
 ## Top-Level Files
 
 | File | Concern |
@@ -86,23 +88,9 @@ Room-level thermal network: 13 rooms, fabric U×A, radiators, ventilation, doorw
 
 ## Standalone Binaries
 
-### `src/bin/adaptive-heating-mvp.rs` (~2,053 lines)
+### `src/bin/adaptive-heating-mvp.rs`
 
-Live V2 adaptive heating controller. Two-loop architecture:
-
-**Outer loop** (every 900s): Open-Meteo forecast → live thermal solver (`bisect_mwt_for_room`) → target flow temp → initial curve guess via heat curve formula.
-
-**Inner loop** (every 60s): proportional feedback on `Hc1ActualFlowTempDesired` toward target flow. Gain 0.05, deadband 0.5°C, max step 0.20. Floor guard: halve gain + double deadband when curve < 0.25.
-
-Key components:
-- `calculate_required_curve()` — forecast + live solver → MWT → flow → curve. Uses default ΔT when compressor not actively heating (ΔT stabilisation fix).
-- `run_outer_cycle()` — full sensor sweep, mode-specific control logic, writes initial curve
-- `run_inner_cycle()` — light eBUS reads, proportional curve adjustment
-- `restore_baseline()` — write `Hc1HeatCurve=0.55` + `Z1OpMode=auto` + `Hc1MinFlowTempDesired=20` on shutdown
-- HTTP API: `/status`, `/mode/{mode}`, `/kill` (toggle restore/resume)
-- Modes: `Occupied`, `ShortAbsence`, `AwayUntil`, `Disabled`, `MonitorOnly`
-
-On startup: `Z1OpMode=night` (SP=19) + `Hc1MinFlowTempDesired=19` when persisted mode is active. If persisted mode is `Disabled` or `MonitorOnly`, startup skips eBUS initialisation. This eliminates Optimum Start, day/night transitions, and the hidden 20°C flow floor that prevented genuine coast while preserving a true disabled baseline.
+Controller entry point and control loops. See [heating control](../../lat.md/heating-control.md) for their inputs, write scope and guards. The `src/bin/pilot/` modules implement preview and verified transfers; use the [operator runbook](../../deploy/pilot-trial/OPERATIONS.md) for the supported routes.
 
 ### `src/bin/thermal-regression-check.rs` (607 lines)
 
@@ -184,6 +172,6 @@ Validated by `lat check`. Cross-linked with `[[wiki refs]]` to source code.
 | eBUS polling | `scripts/ebusd-poll.sh` on pi5data |
 | Octopus data refresh | `~/git/octopus/` — `npm run cli -- refresh` |
 | Octopus tariff account truth | `src/octopus_tariff.rs` + `~/git/octopus/.envrc` |
-| Controller deploy to pi5data | `scripts/sync-to-pi5data.sh`, then native `cargo build --release` on `pi5data` |
+| Controller deploy to pi5data | [Deployment workflow](../../lat.md/architecture.md#deployment-workflow) |
 | VRC 700 settings | `docs/vrc700-settings-audit.md` |
 | Monitoring infrastructure | `heating-monitoring-setup.md`, `docs/emon-installation-runbook.md` |

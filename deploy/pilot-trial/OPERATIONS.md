@@ -1,57 +1,43 @@
 # Heating trial operator runbook
 
-Use the phone or controller client to change heating control. Use this ledger to compare periods of verified **Vaillant/VRC 700** and **adaptive** control for this installation. The ledger commands do not hand over control, start or stop services, restore settings, write telemetry, or require a Rust rebuild. Perform and verify any separately authorised handover before recording it. No trial dates are seeded.
+Use this procedure to compare supervised **space heating** with normal **Vaillant/VRC 700** control. The phone and Bash client send requests to the same running controller. Only the controller switches heating and records the corresponding period. The Vaillant retains hot water and its fixed timers. A running service is not an active adaptive period.
 
-## Install and start
+## Check first
 
-On the target with the checkout containing this directory and `scripts/pilot-trial.sh`, run from its root:
+On the phone, open `http://pi5data:3030/` → **Space heating**. There is one status-dependent button, not three mode buttons. For the CLI examples use Bash **on pi5data**, from `~/adaptive-heating-mvp`, with the installed service running. Start with read-only checks:
 
 ```bash
-bash scripts/pilot-trial.sh install
-read -r -p 'Verified Vaillant start (ISO timestamp with offset): ' VERIFIED_FROM
-read -r -p 'Verification evidence (no personal details): ' EVIDENCE
-bash scripts/pilot-trial.sh start vaillant "$VERIFIED_FROM" "$EVIDENCE"
+cd ~/adaptive-heating-mvp
+curl -fsS http://127.0.0.1:3031/status
 bash scripts/pilot-trial.sh latest
-bash scripts/pilot-trial.sh report
 ```
 
-By default this uses `docker exec -i timescaledb psql -U energy -d energy` on the Docker host. For a configured local `psql`, set `TIMESCALEDB_CONNINFO` to a libpq connection string before running the same commands (for example `export TIMESCALEDB_CONNINFO='service=energy'` with a configured service and passfile). The connection needs schema creation rights for installation and write access to the ledger for start/close/open/feedback; report/latest need schema USAGE and SELECT on the queried views and tables. Use the deployment's existing access provisioning; the installer does not create roles, alter telemetry, or grant access to observers.
+Read `mode`, `last_reason`, `target_flow_c`, `handback_pending` and `ledger_close_pending` alongside the recorded mode, period start and source freshness. The phone obtains status via `GET /api/heating/status` → `GET /status`. These checks answer different questions: what the software is doing, what still needs recovery, and which period is attributable. If they disagree, or the phone says **Status unavailable**, investigate; don't infer ownership from the button, a decision row or a saved mode file.
 
-To start with adaptive instead, replace `start vaillant` with `start adaptive` **only** if verified adaptive ownership begins the trial. Enter the actual verification time, not a planned time, the time you type the command, or the latest telemetry timestamp. Timestamps require an offset, e.g. `2024-10-27T01:00:00+01:00` equals `2024-10-27T00:00:00Z`. Output timestamps are UTC.
+## Preview, start and return
 
-## Record handovers and comfort observations
+Choose **one** client per action. Rows are alternatives, not a script to run in sequence. Start and hand-back can write real heating settings and change attribution: each requires approval for that operation. For the first supervised block start while home in daylight and able to watch the result and hand back; this is an operator check, not a daylight or occupancy interlock. Hand back and verify before leaving it unsupervised. Do not set the wall panel to Night or enable Vaillant’s own adaptive heat curve; neither starts this controller.
 
-**For live switches use the phone or the controller client**, not manual close/open. `bash scripts/switch-pilot-period.sh preview` sends a one-shot no-write preview. While home in daylight, `adaptive` selects the first supervised block with zone-off coasting disabled; `vaillant` requests verified hand-back for a control block. Both switches are controller/ledger operations. A failed read-back or ledger update is unconfirmed: inspect the status, period and settings before retrying. Do not fall back to old mode or kill toggles. To end the study, first return to Vaillant and verify the result, then use `bash scripts/pilot-trial.sh finish`. No timer or complaint ends the study.
+| Action on phone | Bash client | HTTP POST: hub (:3030) → controller (:3031) |
+|---|---|---|
+| No preview button | `bash scripts/switch-pilot-period.sh preview` | `/api/heating/action/preview` → `/mode/heating_preview` |
+| **Start adaptive period**; confirm the prompt | `bash scripts/switch-pilot-period.sh adaptive` | `/api/heating/action/start-trial` → `/mode/heating_trial` |
+| **Return to Vaillant control** | `bash scripts/switch-pilot-period.sh vaillant` | `/api/heating/action/handback` → `/handback` |
 
-If a read-back times out, check the response, controller status and ledger before doing anything else. An independently verified Vaillant snapshot can reopen a gap at its verification time; do not backdate it. The read-only verifier requires no physical or ledger recovery pending.
+- **Preview:** examine observed temperatures, freshness, the proposed outer-loop curve and one-minute feedback (or hold reason), and the DHW timer opportunity. It appends `~/.local/state/adaptive-heating-mvp/heating-preview.jsonl`, separate from real decisions (`actions.jsonl` and the PostgreSQL `adaptive_heating_mvp` table). No plant write or period change. An opportunity isn't a charge; a successful preview isn't takeover or a prediction of measured savings.
+- **Start:** the controller requires fresh Leather and valid outdoor/plant inputs, a heating-compatible status, an acceptable maximum flow, a verified Vaillant baseline and a usable ledger. It ends verified prior attribution before a takeover write. Look for `ok: true`, `action: activated`, `mode: heating_trial` and verified initial curve 0.55, minimum flow 19°C, zone night (setpoint 19°C). The controller checks the fixed settings too, then opens the adaptive period. Check `latest` for `adaptive` and watch subsequent actual decisions and temperatures; the initial settings aren't evidence that the loop subsequently adjusted the curve.
+- **Supervise:** the loop targets Leather at 20.5°C by day and a 20°C floor overnight. It adjusts the heating curve, not the setpoint, hot water, timers or battery. It does not switch the zone off to coast. DHW, defrost or unverified critical inputs inhibit adjustments; a hold does not hand back or end the study. Observe comfort, overrides, missing decisions and plant response. Use explicit hand-back when returning control; don't rely on a report, timer or restart.
+- **Hand-back:** look for **Hand-back verified.** or a successful controller response with the three verified settings: `Hc1HeatCurve=0.55`, `Hc1MinFlowTempDesired=20`, `Z1OpMode=auto`. Check disabled mode, no target, both pending flags false, and `latest` showing Vaillant for an ongoing study. The fixed checks include zone day/night 21/19°C, DHW auto/auto, target 45°C and all seven timers (04:00–07:00, 13:00–16:00, 22:00–end of day). Verified hand-back starts or preserves a control period; it neither resumes adaptive heating on repeat nor ends the study.
 
-The lower-level ledger commands below are for initialisation or an operator reconciling an independently verified gap, not a substitute for switching the plant.
+**If a request times out, fails or is unconfirmed:** do not resend it blindly, send the other client's POST, or use a legacy toggle. Read status and `latest`; inspect the response, `journalctl -u adaptive-heating-mvp --since '1 hour ago'` and forced readbacks. Physical recovery is attempted even when ledger closure fails; neither a disabled flag nor an error proves what happened at the plant. Leave the interval unscored until verified. With disabled mode, no target and neither recovery flag pending, `bash scripts/verify-vaillant-period.sh --save` can independently check Vaillant and save the complete timestamped snapshot. It does not restore settings or open a period. Do not backdate attribution to the request time.
 
-1. Verify Vaillant ownership from the approved baseline/settings readback and the absence of adaptive writes; verify adaptive ownership from controller status and expected actuator readback. A decision row alone proves neither. Record the check and, if available, a reference to the corroborating evidence in a single-line note.
-2. Close the current period at the **exclusive end of verified attribution**. If the takeover time is uncertain, close on the conservative side at the last defensible boundary; leave the uncertain interval unverified. Open the next period only once its mode and start are verified. If verification never arrives, leave the ledger closed. An exact, verified transition can use the same instant for both boundaries.
-3. Record only an actual comfort observation. Use its actual time, not the time of entry. The allowed person values are Jack, Carol, Elvina, Aldora and Sterling (case-sensitive). Room is trimmed free text of 1–80 characters, with no control characters. Do not include occupancy assumptions, medical information or other personal details in free text.
+**Unsupported for switching:** occupied/away/short-absence/monitor-only, disabled and kill POSTs; manual register or timer writes; starting a second service; editing state; and ledger `start/open/close`. At checkpoint `4a330ec`, `/kill` and `/mode/disabled` still call hand-back; the revised router rejects them. Never probe legacy routes on the plant. `restore-baseline` is a stopped-service maintenance command, not a second client. Restart is passive with recovery of unfinished hand-back, never automatic adaptive resumption.
 
-```bash
-read -r -p 'Exclusive end of prior verified period: ' VERIFIED_UNTIL
-read -r -p 'Prior mode end evidence: ' EVIDENCE
-bash scripts/pilot-trial.sh close "$VERIFIED_UNTIL" "$EVIDENCE"
+## Comfort and study end
 
-# After verifying that adaptive has taken over:
-read -r -p 'Verified adaptive start: ' VERIFIED_FROM
-read -r -p 'Adaptive readback evidence: ' EVIDENCE
-bash scripts/pilot-trial.sh open adaptive "$VERIFIED_FROM" "$EVIDENCE"
+In **Room comfort**, choose the person, actual room and **Too hot**, **Too cold** or **OK (comfortable)**, then **Save comfort report**. Use the observation time (blank uses phone time). This records evidence in either period; it does not change heating. The hub relays `POST /api/heating/feedback` to `POST /trial/feedback`. On retry retain the same `observation_id`, `observed_at`, person, room and sensation. A saved report echoes the observation and a separate `recorded_at`; changing details under the same ID conflicts (controller HTTP 409). The CLI equivalent is `bash scripts/pilot-trial.sh feedback ID OBSERVED_AT PERSON ROOM SENSATION`; see the accepted fields below. Silence is not an OK report.
 
-read -r -p 'Stable observation ID: ' OBSERVATION_ID
-read -r -p 'When it was observed (RFC3339 with offset): ' OBSERVED_AT
-read -r -p 'Person: ' PERSON
-read -r -p 'Room: ' ROOM
-read -r -p 'Sensation (too_hot, too_cold, or ok): ' SENSATION
-bash scripts/pilot-trial.sh feedback "$OBSERVATION_ID" "$OBSERVED_AT" "$PERSON" "$ROOM" "$SENSATION"
-```
-
-For verified fallback, close and then open `vaillant`. Repeating the same operation with the same instant/evidence (or the same observation ID and contents) is a no-op, even after later handovers. Conflicting retries fail; the CLI has no overwrite, deletion, or backfill-by-guessing command. While a verified period remains open, it is attributed through the query cutoff; close promptly when verification no longer applies.
-
-On an existing ledger, rerun `bash scripts/pilot-trial.sh install` **before** using the new controller or report queries. The upgrade widens the sensation check in place without rewriting existing observations. Only legacy Aldora/`too_cold` observations may have an unknown room. Old two-field HTTP requests and `feedback ID OBSERVED_AT [NOTE]` still mean Aldora/`too_cold` with unknown room. Legacy and general observations share one ID namespace. Times are compared as instants at PostgreSQL microsecond precision; the ledger rejects future observation times. The phone fills a blank time using its clock and must reuse that timestamp on retry.
+Only if the operator decides to **end the study**, first hand back and verify, then run `bash scripts/pilot-trial.sh finish`. This independently checks Vaillant before finishing the ledger; an ordinary control period, a complaint or a daily report does not finish it.
 
 ## Query and interpret
 
@@ -75,9 +61,17 @@ bash scripts/pilot-trial.sh report "$FROM" "$UNTIL"
 | Leather | `emonth.temperature` minute means. London clock day is `[07:00, 23:00)` with 20–21°C band; night uses the 20°C floor. Shows sampled/missing slots and below/above-band counts among observed slots only. Slot counts include partial edge slots and handle London DST. They are not durations or occupancy estimates. |
 | Aldora | `zigbee` device `aldora_temp_humid` gives observed sensor context only. Only feedback explicitly naming the room `aldora` (case-insensitive) includes the latest valid reading no more than 30 minutes **before or at** observation time, if any. Unknown rooms and other rooms have no attached Aldora reading. |
 
-Each feedback row shows person, room (unknown for legacy reports), sensation, observed time and recording time. `latest` shows the most recent explicit observation, or no row if none exists at the cutoff. The comparison counts `too_hot`, `too_cold`, and explicitly submitted `ok` separately. All three counts are zero in a slice with no feedback; no report is not confirmation of comfort.
+Each feedback row shows person, room (unknown for legacy reports), sensation, observed time and recording time. `latest` shows the most recent explicit observation, or no row if none exists at the cutoff. Expect feedback mostly when a room feels too hot or too cold; no routine OK reports are required. The comparison counts `too_hot`, `too_cold`, and explicitly submitted `ok` separately. All three counts are zero in a slice with no feedback; no report is not confirmation of comfort.
 
 Temperature summaries use finite readings in broad plausibility bounds (rooms 0–50°C, outside −50–60°C excluding nonzero float32 subnormals); flow uses 0–3000 L/h. Compare like weather and time-of-day with adequate source coverage and review DHW and carryover before drawing conclusions. This is an observational trial, not a weather-normalised savings estimate, automated safety gate, or causal claim.
+
+## Ledger setup and exceptional reconciliation
+
+Not needed for normal switches. On a new installation, with database approval, run `bash scripts/pilot-trial.sh install`; for this study initialise once with `bash scripts/pilot-trial.sh start vaillant "$VERIFIED_FROM" "$EVIDENCE"` **after** independent verification. Use the actual offset-qualified verification timestamp and a brief readback reference, not a planned time. Re-running install on an old ledger upgrades feedback support without rewriting observations. Do not start another study for a new period.
+
+Only to reconcile an independently evidenced gap: `close VERIFIED_UNTIL EVIDENCE` on the ledger helper ends verified attribution at an exclusive boundary; `open vaillant VERIFIED_FROM EVIDENCE` records the verified snapshot time, never the preceding uncertain interval. Neither changes physical control. Leave it closed without evidence. Identical retries are idempotent; conflicting retries fail.
+
+The helper defaults to local Docker TimescaleDB (energy/energy); a configured local psql can use `TIMESCALEDB_CONNINFO`. Install needs schema creation rights; changes need ledger write access; latest/report need USAGE and SELECT. Use existing provisioning. CLI feedback accepts Jack, Carol, Elvina, Aldora or Sterling, a trimmed room of 1–80 characters without controls, and `too_hot`, `too_cold` or `ok`. Use RFC3339 with offset and avoid personal details in free text. Legacy timestamp-only reports mean Aldora/too_cold, unknown room.
 
 ## Disposable verification
 
@@ -95,4 +89,4 @@ To exercise the real hub proxy, controller, and fake eBUS in an isolated Podman 
 bash scripts/test-pilot-phone.sh target/debug/adaptive-heating-mvp "$HOME/git/z2m-hub/target/debug/z2m-hub"
 ```
 
-The phone fixture checks all three sensations, saved fields, retries, conflicts, and that feedback leaves eBUS writes, controller mode and period attribution unchanged.
+The fixture exercises preview, verified transfers, a model decision, partial failure, feedback and rejected legacy controller POSTs with a fake bus and disposable ledger. See [history evidence](../../lat.md/history-evidence.md#live-pilot-observation) for actual observation sources. A fixture pass is not a supervised house transfer, proof of continuous ownership or evidence of a comfort or electricity benefit.

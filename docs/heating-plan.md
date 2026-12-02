@@ -1,39 +1,13 @@
-# Heating Plan
+# Heating plan
 
-This page is a human-readable entry point to the heating strategy. It is a plan/explanation document, not the canonical source of current system truth. The current operational facts for the topics referenced here live in [`lat.md/`](../lat.md/).
+**Way forward:** compare a supervised, heating-only adaptive period with verified periods of normal Vaillant control. Use the [heating trial operator runbook](../deploy/pilot-trial/OPERATIONS.md) for current status checks, a no-write preview, starting a period, returning control and interpreting the comparison. Do not infer the current mode from this plan.
 
-## Where the current truth lives
+The adaptive loop uses the Leather room temperature and VRC requested-flow readback. A low curve is not “off”; the trial does not command overnight zone-off coasting. DHW charge decisions and fixed timers stay with the Vaillant. The spring controller’s coasting, DHW scheduler and absence modes are not alternatives to this procedure.
 
-Use these `lat.md` sections for the current operational truth behind this plan:
+The question is whether shifting space heat keeps occupied rooms comfortable through DHW pauses and the 16:00–19:00 peak, without leaving them cold while waiting for the 22:00 Cosy window (UK local time). Use room readings and actual too-hot or too-cold reports; feedback is expected mainly when something feels wrong, so silence does not establish comfort. Compare peak grid import and whole heat-pump electricity as secondary measures, with weather, DHW, coverage and carryover accounted for. A preview or test-fixture transfer cannot establish a household benefit.
 
-- [`lat.md/heating-control.md#Heating Control`](../lat.md/heating-control.md#heating-control) — controller objective, live behaviour, overnight strategy, DHW interaction
-- [`lat.md/domain.md#Domain Model`](../lat.md/domain.md#domain-model) — tariff, house/domain assumptions, DHW contention facts
-- [`lat.md/architecture.md#Live Control Path`](../lat.md/architecture.md#live-control-path) — live control path and data flow
-- [`lat.md/constraints.md#Constraints`](../lat.md/constraints.md#constraints) — operational boundaries and gotchas
+- [Controller design and limits](../lat.md/heating-control.md)
+- [Trial and history evidence](../lat.md/history-evidence.md)
+- [Heating reference](heating-reference.md) and [thermal model](room-thermal-model.md) for background
 
-## Current status
-
-For live operational status, open items, and review history, see [`lat.md/plan.md`](../lat.md/plan.md). For current controller behaviour, see [`lat.md/heating-control.md`](../lat.md/heating-control.md).
-
-**Summary as of 11 Apr 2026:** V2 model-predictive controller is live on pi5data. Coast-then-hold overnight logic, daytime forecast-driven MPC, inner-loop proportional feedback, and DHW scheduling are all operational. See `lat.md/plan.md` for the current open items list.
-
-## What this page is for
-
-Use this page when you want a quick human overview of where to read next.
-
-The detailed current controller behaviour is maintained in `lat.md` because it changes with code and live operation. This page should stay short and should not duplicate controller rules, parameter tables, or decision logic.
-
-## Supporting human-readable docs
-
-These documents add explanation and field notes around the canonical plan:
-
-- [Heating reference](heating-reference.md) — supporting notes and measurements
-- [Room thermal model](room-thermal-model.md) — model background and methodology
-- [History evidence workflows](history-evidence-workflows.md) — how to review what happened historically
-- [VRC700 settings audit](vrc700-settings-audit.md) — controller and timer audit context
-
-## When to use which source
-
-- **Need the current truth?** Read [`lat.md/heating-control.md`](../lat.md/heating-control.md) first.
-- **Need background or rationale?** Use the human docs linked above.
-- **Need to change code or control behaviour?** Update `lat.md` alongside the code.
+Use Git for earlier strategies and pilot chronology.

@@ -7,7 +7,7 @@ It also links to file-level source index pages when individual source files need
 - [[domain]] — Core domain model: operating states, house, DHW cylinder, tariff, feeds
 - [[constraints]] — Hard rules, known pitfalls, sensor gotchas, eBUS behaviour
 - [[architecture]] — Binaries, module dependencies, data flow, configuration, implicit contracts
-- [[heating-control]] — V2 two-loop controller, overnight planner, modes, pilot history
+- [[heating-control]] — Heating-only controller, supervised periods, write scope and design lessons
 - [[thermal-model]] — 13-room thermal network: calibration, solver, accuracy, regression gates
 - [[history-evidence]] — Historical heating/DHW reconstruction, history-review, evidence boundaries
 - [[infrastructure]] — Monitoring devices, MQTT topology, eBUS stack, sensors, VRC 700 baseline
